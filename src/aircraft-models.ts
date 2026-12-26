@@ -1,4 +1,5 @@
 import * as T from "three";
+import { aerofoil, bake, finish, Finish, fuselage } from "./military";
 
 /** Recognisable low-poly silhouettes. Plan shapes are in metres, nose toward -Z; the result is in kilometres. */
 export type AircraftType = "f22" | "f35" | "f16" | "f18" | "mig29" | "su27" | "typhoon" | "gripen" | "harrier" | "jumbo" | "helicopter" | "f15" | "b52" | "b2" | "c17" | "kc135" | "e3";
@@ -42,37 +43,53 @@ export const AIRCRAFT: Record<AircraftType, Spec> = {
   e3: { name: "E-3 SENTRY AWACS", mach: 0.8, length: 46.6, width: 3.7, height: 4.2, colour: 0xc9ccd0, trim: 0x7b8086, wing: [[2.3, -4.6], [22.2, 9.3], [22.2, 11.4], [2.3, 5.4]], wingY: -1.2, dihedral: 6, stab: [[1.2, 18], [7.4, 21.8], [7.4, 23.4], [1.2, 23.2]], fins: 1, fin: [[0, 14.6], [9, 20.6], [9, 23.6], [0, 23.4]], finZ: 0, engines: 0, podAt: [[7.8, -2.4, -3.4], [14.1, -1.7, 1.1]], podR: 0.95, rotodome: true, nozzleZ: 23, canopyZ: -20.5, canopy: [1.6, 1.2, 2.6], scale: 1.9, g: 2.5, hp: 12, score: 500, radius: 0.18, role: "heavy", aero: { wl: 650, tw: 0.25, clmax: 1.4, cd0: 0.02, k: 0.05 } },
 };
 const KM = 0.001;
-/** Thin slab from a one-sided plan, mirrored about the centreline. */
-function surface(plan: Plan, thickness: number, mirror = true) {
-  const shape = new T.Shape(plan.map(([x, z]) => new T.Vector2(x, -z))), geometries: T.BufferGeometry[] = [];
-  for (const side of mirror ? [1, -1] : [1]) { const g = new T.ExtrudeGeometry(shape, { depth: thickness, bevelEnabled: false }); g.translate(0, 0, -thickness / 2); g.rotateX(-Math.PI / 2); if (side < 0) g.scale(-1, 1, 1); geometries.push(g); }
-  return geometries;
-}
 function glow(stops: [number, string][]) { const canvas = document.createElement("canvas"); canvas.width = canvas.height = 64; const c = canvas.getContext("2d")!, g = c.createRadialGradient(32, 32, 0, 32, 32, 32); for (const [at, colour] of stops) g.addColorStop(at, colour); c.fillStyle = g; c.fillRect(0, 0, 64, 64); const t = new T.CanvasTexture(canvas); t.colorSpace = T.SRGBColorSpace; return t; }
 let flame: T.Texture | null = null;
 
 /** Returns a group with userData { hull, engines, rotor }. `hull` flashes on hits; `engines` are the nozzle glows. */
 export function buildAircraft(type: AircraftType) {
-  const s = AIRCRAFT[type], group = new T.Group(), body = new T.Group();
-  const hull = new T.MeshStandardMaterial({ color: s.colour, metalness: 0.55, roughness: 0.45, side: T.DoubleSide, emissive: new T.Color(0, 0, 0) }),
-    trim = new T.MeshStandardMaterial({ color: s.trim, metalness: 0.5, roughness: 0.5, side: T.DoubleSide }), glass = new T.MeshStandardMaterial({ color: 0x1b2a33, metalness: 0.9, roughness: 0.12 });
+  const s = AIRCRAFT[type], group = new T.Group(), body = new T.Group(), big = type === "jumbo" || !!s.podAt || !!s.flyingWing;
+  const hull = finish(Finish.Airframe, s.colour, s.flyingWing ? 0.72 : 0.52, 0.14), trim = finish(Finish.Airframe, s.trim, 0.56, 0.14), skin = finish(big ? Finish.Airliner : Finish.Fighter, s.colour, 0.5, 0.14),
+    glass = finish(Finish.Glass, type === "f22" || type === "f35" || type === "f16" ? 0x2a2112 : 0x0d151b, 0.06, 0.35), steel = finish(Finish.Plain, 0x3a3835, 0.42, 0.85), soot = finish(Finish.Plain, 0x0c0b0b, 0.95, 0), white = finish(Finish.Plain, 0xc9cdd0, 0.5, 0.05);
   const add = (g: T.BufferGeometry, m: T.Material, at?: [number, number, number]) => { const mesh = new T.Mesh(g, m); if (at) mesh.position.set(...at); body.add(mesh); return mesh; };
   const half = s.length / 2;
-  // Fuselage: a spindle, sharper at the nose than the tail.
-  const profile: T.Vector2[] = []; for (let i = 0; i <= 14; i++) { const u = i / 14, r = Math.pow(Math.sin(Math.PI * Math.pow(u, type === "jumbo" ? 0.55 : 0.72)), type === "jumbo" ? 0.42 : 0.7); profile.push(new T.Vector2(Math.max(0.02, r), (u - 0.5) * s.length)); }
-  const fuselage = new T.LatheGeometry(profile, 14); fuselage.rotateX(Math.PI / 2); fuselage.scale(s.width / 2, s.height / 2, type === "helicopter" ? 0.55 : 1);
-  if (s.flyingWing) add(new T.SphereGeometry(1, 20, 12).scale(2.4, 1.35, 9.5), hull, [0, 0.35, -2.2]); // B-2: blended centre body, no spindle
-  else add(fuselage, hull, type === "helicopter" ? [0, 0, -2.6] : undefined);
-  const canopy = s.canopy ?? [0.5, 0.6, 1.9]; add(new T.SphereGeometry(1, 12, 8).scale(canopy[0], canopy[1], canopy[2]), glass, [0, s.height * (type === "jumbo" ? 0.3 : 0.36), s.canopyZ]);
-  const wingRoot = s.wingY ?? 0, tilt = ((s.dihedral ?? 0) * Math.PI) / 180;
-  const big = type === "jumbo" || !!s.podAt || !!s.flyingWing;
-  surface(s.wing, s.flyingWing ? 1.1 : big ? 0.9 : 0.22).forEach((g, i) => { const m = add(g, hull, [0, wingRoot, 0]); m.rotation.z = (i ? -1 : 1) * tilt; });
-  if (s.stab) surface(s.stab, 0.16).forEach((g, i) => { const m = add(g, hull, [0, s.stabY ?? (big ? 1.2 : 0.1), 0]); m.rotation.z = ((i ? -1 : 1) * (s.stabDihedral ?? 0) * Math.PI) / 180; });
-  if (s.canard) surface(s.canard, 0.12).forEach((g) => add(g, trim, [0, 0.35, 0]));
+  const w = s.width, h = s.height, L = s.length;
+  if (s.flyingWing) add(new T.SphereGeometry(1, 32, 20).scale(2.6, 1.35, 9.6), skin, [0, 0.25, -1.6]); // B-2: blended centre body, no separate fuselage
+  else if (type === "helicopter") add(fuselage([[0, 0.02, 0], [0.03, 0.34, 0], [0.09, 0.62, 0], [0.2, 0.92, 0], [0.34, 1, 0], [0.55, 1, 0], [0.75, 0.82, 0.1], [0.9, 0.5, 0.25], [1, 0.2, 0.35]], L * 0.55, w, h, 20, 0.8), hull, [0, 0, -2.6]);
+  // Transport: a round tube with a blunt nose and an upswept tail cone.
+  else if (big) add(fuselage([[0, 0.01, 0], [0.006, 0.26, 0], [0.02, 0.5, 0], [0.045, 0.75, 0], [0.08, 0.92, 0], [0.12, 1, 0], [0.4, 1, 0], [0.66, 1, 0], [0.76, 0.9, h * 0.06], [0.86, 0.66, h * 0.17], [0.94, 0.38, h * 0.29], [1, 0.1, h * 0.38]], L, w, h, 32), skin);
+  // Fighter: pointed radome, forward fuselage, full-width centre section, then in to the engine bay.
+  else add(fuselage([[0, 0.01, 0], [0.02, 0.1, 0], [0.06, 0.24, 0], [0.12, 0.42, 0], [0.2, 0.6, 0], [0.3, 0.8, 0], [0.42, 1, 0], [0.7, 1, 0], [0.86, 0.88, 0], [0.97, s.engines === 2 ? 0.72 : 0.62, 0]], L, w, h, 28, 0.86), skin);
+  const canopy = s.canopy ?? [0.5, 0.6, 1.9];
+  if (type === "jumbo") add(fuselage([[0, 0.02, 0], [0.05, 0.5, 0], [0.14, 0.86, 0], [0.28, 1, 0], [0.6, 1, 0], [0.85, 0.7, 0], [1, 0.05, 0]], 24, w * 0.62, h * 0.62, 24), skin, [0, h * 0.27, -L / 2 + 16]);
+  else if (!big || s.flyingWing) {
+    add(new T.SphereGeometry(1, 24, 14).scale(canopy[0] * 0.92, canopy[1] * 0.95, canopy[2] * 1.12), glass, [0, h * (type === "helicopter" ? 0.22 : s.flyingWing ? 0.36 : 0.27), s.canopyZ]);
+    // The spine carries the canopy line back into the fuselage.
+    if (!s.flyingWing) add(new T.SphereGeometry(1, 18, 10).scale(canopy[0] * 0.95, canopy[1] * 0.78, L * 0.24), hull, [0, h * 0.26, s.canopyZ + L * 0.2]);
+  }
+  const wingRoot = s.wingY ?? 0, tilt = ((s.dihedral ?? 0) * Math.PI) / 180, root = s.wing[0];
+  for (const side of [1, -1] as const) {
+    const panel = (plan: Plan, ratio: number, paint: T.Material, at: [number, number, number], roll: number) => { add(aerofoil(plan, ratio, side), paint, at).rotation.z = side * roll; };
+    panel(s.wing, s.flyingWing ? 0.1 : big ? 0.115 : 0.05, hull, [0, wingRoot, 0], tilt);
+    if (s.stab) panel(s.stab, big ? 0.1 : 0.045, hull, [0, s.stabY ?? (big ? 1.2 : 0.1), 0], ((s.stabDihedral ?? 0) * Math.PI) / 180);
+    if (s.canard) panel(s.canard, 0.05, trim, [0, 0.35, 0], 0);
+    // Leading-edge root extensions of the lifting-body fighters.
+    if (type === "f16" || type === "f18" || type === "mig29" || type === "su27" || type === "f35") panel([[0.3, -L * 0.27], [root[0] + 0.55, root[1] + 0.6], [root[0] + 0.55, root[1] + 2.4], [0.3, root[1] + 3]], 0.03, hull, [0, wingRoot + 0.08, 0], 0);
+    // Stores on the types that carry them outside: a missile under each half wing and one at the tip.
+    if (!big && type !== "f22" && type !== "f35" && type !== "helicopter") {
+      const tip = s.wing[1], mid = root[0] + (tip[0] - root[0]) * 0.5, lead = root[1] + (tip[1] - root[1]) * 0.5;
+      const missile = (x: number, y: number, z: number, long: number) => {
+        add(new T.CylinderGeometry(0.09, 0.09, long, 10).rotateX(Math.PI / 2), white, [side * x, y, z]); add(new T.ConeGeometry(0.09, 0.32, 10).rotateX(-Math.PI / 2), steel, [side * x, y, z - long / 2 - 0.16]);
+        for (const turn of [0.785, 2.356]) add(new T.BoxGeometry(0.62, 0.025, 0.34).rotateZ(turn), white, [side * x, y, z + long / 2 - 0.2]);
+      };
+      const drop = (x: number) => wingRoot + (x - root[0]) * Math.sin(tilt);
+      add(new T.BoxGeometry(0.1, 0.42, 1.5), trim, [side * mid, drop(mid) - 0.3, lead + 1.6]); missile(mid, drop(mid) - 0.58, lead + 1.3, 3.3); missile(tip[0] + 0.1, drop(tip[0]), tip[1] + 0.5, 2.7);
+    }
+  }
   // Fins: the plan is drawn in the wing plane, then stood up and canted outward.
-  for (const side of s.fins === 0 ? [] : s.fins === 2 ? [1, -1] : [0]) { const g = surface(s.fin, 0.16, false)[0]; g.rotateZ(Math.PI / 2 - (side * (s.finCant ?? 0) * Math.PI) / 180); add(g, trim, [side * (s.finSpread ?? 0), s.height * 0.3, s.finZ]); }
-  if (s.intakes === "side" || s.intakes === "cheek") for (const side of [1, -1]) add(new T.BoxGeometry(s.intakes === "cheek" ? 1.1 : 0.8, 0.9, s.length * 0.28), trim, [side * (s.width * 0.42), -0.15, -s.length * 0.06]);
-  if (s.intakes === "chin") add(new T.BoxGeometry(1.1, 0.7, s.length * 0.26), trim, [0, -s.height * 0.42, -s.length * 0.1]);
+  for (const side of s.fins === 0 ? [] : s.fins === 2 ? [1, -1] : [0]) { const g = aerofoil(s.fin, big ? 0.09 : 0.045); g.rotateZ(Math.PI / 2 - (side * (s.finCant ?? 0) * Math.PI) / 180); add(g, big ? hull : trim, [side * (s.finSpread ?? 0), h * 0.3, s.finZ]); }
+  if (s.intakes === "side" || s.intakes === "cheek") for (const side of [1, -1]) { const iw = s.intakes === "cheek" ? 1.1 : 0.8, x = side * w * 0.42, z = -L * 0.06; add(new T.BoxGeometry(iw, 0.95, L * 0.3), hull, [x, -0.12, z]); add(new T.BoxGeometry(iw * 0.82, 0.76, 0.05), soot, [x, -0.12, z - L * 0.15 - 0.02]); }
+  if (s.intakes === "chin") { add(new T.BoxGeometry(1.15, 0.75, L * 0.3), hull, [0, -h * 0.42, -L * 0.1]); add(new T.BoxGeometry(0.98, 0.58, 0.05), soot, [0, -h * 0.42, -L * 0.25 - 0.02]); }
   if (s.sting) { const c = new T.ConeGeometry(0.45, 4.2, 8); c.rotateX(Math.PI / 2); add(c, hull, [0, 0.1, half + 0.9]); }
   if (type === "jumbo") {
     add(new T.BoxGeometry(s.width * 1.01, 0.5, s.length * 0.72), trim, [0, 0.4, 0]);
@@ -87,9 +104,9 @@ export function buildAircraft(type: AircraftType) {
   let dome: T.Object3D | null = null;
   if (s.rotodome) {
     // E-3: a 9.1 m rotodome on two struts above the aft fuselage, white with the dark radome band.
-    dome = new T.Group(); dome.position.set(0, s.height / 2 + 3.4, 7.5); body.add(dome);
-    dome.add(new T.Mesh(new T.CylinderGeometry(4.55, 4.55, 1.8, 40), new T.MeshStandardMaterial({ color: 0xe9ebee, roughness: 0.5 })));
-    const band = new T.Mesh(new T.CylinderGeometry(4.58, 4.58, 0.5, 40, 1, true), new T.MeshStandardMaterial({ color: 0x24282c, roughness: 0.6, side: T.DoubleSide })); dome.add(band);
+    dome = new T.Group(); dome.userData.live = true; dome.position.set(0, s.height / 2 + 3.4, 7.5); body.add(dome);
+    dome.add(new T.Mesh(new T.CylinderGeometry(4.55, 4.55, 1.8, 40), finish(Finish.Plain, 0xd9dcdf, 0.5, 0.05)));
+    const band = new T.Mesh(new T.CylinderGeometry(4.58, 4.58, 0.5, 40, 1, true), finish(Finish.Plain, 0x24282c, 0.6, 0.05)); dome.add(band);
     for (const dz of [-1.3, 1.3]) add(new T.BoxGeometry(0.5, 3.4, 1.6), hull, [0, s.height / 2 + 1.5, 7.5 + dz]);
   }
   if (s.boom) {
@@ -102,7 +119,7 @@ export function buildAircraft(type: AircraftType) {
   if (type === "helicopter") {
     const boom = new T.CylinderGeometry(0.28, 0.5, 8, 8); boom.rotateX(Math.PI / 2); add(boom, hull, [0, 0.35, 3.4]);
     add(new T.CylinderGeometry(0.25, 0.25, 1, 8), trim, [0, 1.45, -2.4]);
-    rotor = new T.Group(); for (let i = 0; i < 4; i++) { const blade = new T.Mesh(new T.BoxGeometry(7.3, 0.05, 0.42), trim); blade.position.x = 3.65; const arm = new T.Group(); arm.rotation.y = (i * Math.PI) / 2; arm.add(blade); rotor.add(arm); }
+    rotor = new T.Group(); rotor.userData.live = true; for (let i = 0; i < 4; i++) { const blade = new T.Mesh(new T.BoxGeometry(7.3, 0.05, 0.42), trim); blade.position.x = 3.65; const arm = new T.Group(); arm.rotation.y = (i * Math.PI) / 2; arm.add(blade); rotor.add(arm); }
     const disc = new T.Mesh(new T.CircleGeometry(7.3, 40).rotateX(-Math.PI / 2), new T.MeshBasicMaterial({ color: 0x20261c, transparent: true, opacity: 0.16, side: T.DoubleSide, depthWrite: false })); rotor.add(disc);
     rotor.position.set(0, 2, -2.4); body.add(rotor);
     const tail = new T.Mesh(new T.CircleGeometry(1.4, 20).rotateY(Math.PI / 2), new T.MeshBasicMaterial({ color: 0x20261c, transparent: true, opacity: 0.3, side: T.DoubleSide, depthWrite: false })); tail.position.set(0.35, 1.6, 7.6); body.add(tail);
@@ -111,12 +128,13 @@ export function buildAircraft(type: AircraftType) {
   flame ??= glow([[0, "#ffffff"], [0.25, "#ffc890"], [1, "#ff401000"]]);
   const engines: T.Sprite[] = [], nozzles: [number, number, number][] = s.podAt ? s.podAt.flatMap(([x, y, z]) => [[x, y, z + 3], [-x, y, z + 3]] as [number, number, number][]) : s.pods ? [[11.5, -1.9, 1.6], [-11.5, -1.9, 1.6], [21, -1, 8.6], [-21, -1, 8.6]] : s.engines === 2 ? [[s.spread ?? 1, 0, s.nozzleZ], [-(s.spread ?? 1), 0, s.nozzleZ]] : s.engines === 1 ? [[0, 0, s.nozzleZ]] : [];
   for (const at of nozzles) {
-    if (!s.pods && !s.podAt) { const n = new T.CylinderGeometry(0.55, 0.7, 1.2, 12, 1, true); n.rotateX(Math.PI / 2); add(n, new T.MeshStandardMaterial({ color: 0x25282c, metalness: 0.8, roughness: 0.4, side: T.DoubleSide }), [at[0], at[1], at[2] - 0.5]); }
+    if (!s.pods && !s.podAt) { add(new T.CylinderGeometry(0.46, 0.66, 1.5, 20).rotateX(Math.PI / 2), steel, [at[0], at[1], at[2] - 0.55]); add(new T.CylinderGeometry(0.38, 0.38, 0.03, 18).rotateX(Math.PI / 2), soot, [at[0], at[1], at[2] + 0.21]); }
     const sprite = new T.Sprite(new T.SpriteMaterial({ map: flame, color: new T.Color(1, 0.5, 0.22).multiplyScalar(5), blending: T.AdditiveBlending, depthWrite: false, transparent: true, toneMapped: false })); sprite.position.set(at[0], at[1], at[2] + 0.4); sprite.userData.base = s.pods || s.podAt ? 2.2 : 3.2; body.add(sprite); engines.push(sprite);
   }
   // Navigation lights help pick out attitude at a distance.
-  const tip = s.wing[1]; for (const side of [1, -1]) { const lamp = new T.Mesh(new T.SphereGeometry(0.16, 6, 5), new T.MeshBasicMaterial({ color: new T.Color(side > 0 ? 0.1 : 1, side > 0 ? 1 : 0.1, 0.1).multiplyScalar(6), toneMapped: false })); lamp.position.set(side * tip[0], wingRoot + tip[0] * Math.sin(tilt), tip[1]); body.add(lamp); }
+  const tip = s.wing[1]; for (const side of [1, -1]) { const lamp = new T.Mesh(new T.SphereGeometry(0.13, 6, 5), finish(Finish.Lamp, side > 0 ? 0x10ff30 : 0xff1010)); lamp.position.set(side * tip[0], wingRoot + tip[0] * Math.sin(tilt), tip[1]); body.add(lamp); }
+  const paint = bake(body, type);
   body.scale.setScalar(KM * s.scale); group.add(body);
-  group.userData = { hull, engines, rotor, dome, type };
+  group.userData = { hull: paint, engines, rotor, dome, type };
   return group;
 }

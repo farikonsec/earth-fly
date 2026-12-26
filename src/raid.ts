@@ -5,6 +5,7 @@ import { airVelocity } from "./combat-ai";
 import { buildAircraft } from "./aircraft-models";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.js";
+import { bake, reflectSky } from "./military";
 import type { RadarContact } from "./contacts";
 import type { Combat, Drone } from "./combat";
 import type { V } from "./vector";
@@ -89,13 +90,13 @@ function loadDetailed() {
   detailed = Promise.all((Object.keys(DETAILED) as BomberType[]).map(async (type) => {
     try {
       const spec = DETAILED[type], scene = (await loader.loadAsync(spec.url)).scene, box = new T.Box3().setFromObject(scene), size = box.getSize(new T.Vector3()), c = box.getCenter(new T.Vector3());
-      scene.position.sub(c); const wrap = new T.Group(); wrap.add(scene); wrap.rotation.y = Math.PI; wrap.scale.setScalar(spec.length / size.z); wrap.position.z = spec.centre;
+      scene.traverse((o) => { const m = (o as T.Mesh).material as T.MeshStandardMaterial | undefined; if (m?.isMeshStandardMaterial) reflectSky(m); }); scene.position.sub(c); const wrap = new T.Group(); wrap.add(scene); wrap.rotation.y = Math.PI; wrap.scale.setScalar(spec.length / size.z); wrap.position.z = spec.centre;
       return [type, wrap] as const;
     } catch (error) { console.warn(`Bomber model ${type} not loaded, keeping the simple one`, error); return [type, null] as const; }
   })).then((pairs) => Object.fromEntries(pairs.filter(([, m]) => m)) as Partial<Record<BomberType, T.Object3D>>);
   return detailed;
 }
-interface Bomber { type: BomberType; props: T.Object3D[]; drone: Drone; model: T.Group; offset: [number, number, number]; alive: boolean; missile: number; gun: number; burst: number }
+interface Bomber { type: BomberType; props: T.Object3D[]; drone: Drone; model: T.Group; offset: [number, number, number]; alive: boolean; missile: number; gun: number; burst: number; near?: T.Object3D; far?: T.Group }
 interface Escort { model: T.Group; offset: [number, number, number]; drone: Drone | null; lost: boolean }
 
 export class Raid {
@@ -119,7 +120,8 @@ export class Raid {
     this.upgrade = () => void loadDetailed().then((models) => {
       for (const b of this.bombers) {
         const real = models[b.type]; if (!real) continue;
-        for (const child of [...b.model.children]) if (!child.userData.keep) b.model.remove(child);
+        // Beyond a few kilometres the detail cannot be seen, so the simple shape stands in, folded into one mesh.
+        b.far = new T.Group(); for (const child of [...b.model.children]) if (!child.userData.keep) b.far.add(child); bake(b.far, b.type); b.model.add(b.far);
         // The real Tu-95 propellers are fixed in the mesh, so only the spinning blur discs stay from the simple model.
         for (const hub of b.props) {
           for (const part of [...hub.children]) if (!part.userData.blur) hub.remove(part);
@@ -127,7 +129,7 @@ export class Raid {
           const inner = Math.abs(hub.position.x) < 10, side = Math.sign(hub.position.x);
           hub.position.set(side * (inner ? 6 : 12), inner ? -2.45 : -2.1, (inner ? -10.4 : -7.25) + (hub.userData.spin > 0 ? 0 : 0.9)); hub.scale.setScalar(2.6 / 2.85);
         }
-        b.model.add(real.clone());
+        b.near = real.clone(); b.model.add(b.near);
       }
     });
   }
@@ -170,6 +172,7 @@ export class Raid {
     for (const b of this.bombers) {
       const p = at(b.offset); b.drone.p.copy(p); b.drone.v.copy(airVelocity(p)).addScaledVector(forward, RAID.speed);
       b.model.visible = shown && b.alive; b.model.position.copy(p).sub(ship); b.model.quaternion.copy(attitude);
+      if (b.near && b.far) { b.near.visible = b.model.position.lengthSq() < 100; b.far.visible = !b.near.visible; }
       if (b.model.visible) for (const hub of b.props) hub.rotation.z += hub.userData.spin * dt * 31;
     }
     this.nearest.tu95 = this.nearest.tu160 = 1e9;

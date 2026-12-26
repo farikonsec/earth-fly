@@ -4,6 +4,7 @@ import { EARTH } from "./earth";
 import { airVelocity } from "./combat-ai";
 import { lineOfSight, type RadarContact } from "./contacts";
 import { buildAircraft, type AircraftType } from "./aircraft-models";
+import { aerofoil, bake, finish, Finish, fuselage, shipHull } from "./military";
 import type { Combat, Drone } from "./combat";
 import type { V } from "./vector";
 
@@ -34,37 +35,76 @@ const SHIPS: Record<Kind, { label: string; hp: number; score: number; half: [num
 /** Formation in metres: right of track, ahead of the carrier. */
 const FORMATION: [Kind, number, number][] = [["carrier", 0, 0], ["destroyer", -1400, 1600], ["destroyer", 1500, 1300], ["destroyer", 300, -2100], ["support", -900, -1500], ["submarine", 1100, 2900]];
 
-const paint = (c: number, rough = 0.7) => new T.MeshStandardMaterial({ color: c, roughness: rough, metalness: 0.25 });
-/** A pointed hull from the waterline up; metres, bow toward -Z. */
-function hull(length: number, beam: number, height: number, m: T.Material, bow = 0.22) {
-  const L = length / 2, B = beam / 2, s = new T.Shape([[0, -L], [B * 0.7, -L + length * bow * 0.5], [B, -L + length * bow], [B, L * 0.9], [B * 0.8, L], [-B * 0.8, L], [-B, L * 0.9], [-B, -L + length * bow], [-B * 0.7, -L + length * bow * 0.5]].map(([x, z]) => new T.Vector2(x, -z)));
-  const g = new T.ExtrudeGeometry(s, { depth: height + 3, bevelEnabled: false }); g.rotateX(-Math.PI / 2); g.translate(0, -3, 0);
-  return new T.Mesh(g, m);
-}
+/** Ski-jump at the bow of a carrier: metres of rise at `ahead` metres from the middle of the ship. */
+const ramp = (ahead: number) => 5.5 * Math.min(1, Math.max(0, (ahead - 112) / 38)) ** 2;
 function vessel(kind: Kind, side: GroupSpec["side"], jet: AircraftType) {
-  const g = new T.Group(), grey = paint(side === "hostile" ? 0x4b5158 : 0x8c949c), dark = paint(side === "hostile" ? 0x30353b : 0x5d656d), deck = paint(side === "hostile" ? 0x2b2e31 : 0x3b4045, 0.9), flag = paint(side === "hostile" ? 0xb3202a : 0x1f5fbf), white = paint(0xe8eaec);
-  const box = (w: number, h: number, l: number, m: T.Material, x: number, y: number, z: number) => { const b = new T.Mesh(new T.BoxGeometry(w, h, l), m); b.position.set(x, y, z); g.add(b); return b; };
+  const g = new T.Group(), red = side === "hostile", base = red ? 0x565e66 : 0x838c94, dim = red ? 0x3a4047 : 0x636b73;
+  const plate = finish(Finish.Hull, base, 0.62, 0.1), house = finish(Finish.Cabin, base, 0.6, 0.08), grey = finish(Finish.Plain, base, 0.6, 0.1), dark = finish(Finish.Plain, dim, 0.6, 0.15), black = finish(Finish.Plain, 0x16181a, 0.75, 0.1),
+    deck = finish(Finish.Deck, red ? 0x4a3a35 : 0x43494e, 0.92, 0), flight = finish(Finish.FlightDeck, red ? 0x34383b : 0x3c4145, 0.94, 0), white = finish(Finish.Plain, 0xd6d9da, 0.45, 0.05), glass = finish(Finish.Glass, 0x0d1418, 0.08, 0.2), orange = finish(Finish.Plain, 0xc2501a, 0.6, 0);
+  const put = (geometry: T.BufferGeometry, m: T.Material, x = 0, y = 0, z = 0) => { const b = new T.Mesh(geometry, m); b.position.set(x, y, z); g.add(b); return b; };
+  const box = (w: number, h: number, l: number, m: T.Material, x: number, y: number, z: number) => put(new T.BoxGeometry(w, h, l), m, x, y, z);
+  const pole = (r: number, h: number, x: number, y: number, z: number, m: T.Material = dark) => put(new T.CylinderGeometry(r * 0.6, r, h, 8), m, x, y, z);
+  /** Deckhouse with sides leaning in, as warships have: base centre, size, and how far the top is drawn in. */
+  const tower = (w: number, h: number, l: number, x: number, y: number, z: number, lean = 0.12, m: T.Material = house) => { const b = new T.CylinderGeometry(Math.SQRT1_2 * (1 - lean), Math.SQRT1_2, 1, 4, 1).rotateY(Math.PI / 4).toNonIndexed(); b.computeVertexNormals(); b.scale(w, h, l); return put(b, m, x, y + h / 2, z); };
+  const dish = (r: number, x: number, y: number, z: number, m: T.Material = white) => put(new T.SphereGeometry(r, 16, 12), m, x, y, z);
+  /** Close-in gun: a drum, a white dome and its barrels. */
+  const ciws = (x: number, y: number, z: number, aft = 1) => { pole(1.1, 1.6, x, y + 0.8, z, grey); dish(0.95, x, y + 2.6, z); put(new T.CylinderGeometry(0.16, 0.16, 2.6, 6).rotateX(Math.PI / 2), black, x, y + 2, z + aft * 1.6); };
+  const boat = (x: number, y: number, z: number) => put(new T.CapsuleGeometry(1.1, 6, 4, 8).rotateX(Math.PI / 2), orange, x, y, z);
+  /** Guard rails and whip aerials along a deck edge. */
+  const rails = (half: number, y: number, from: number, to: number) => { for (const s of [1, -1]) { box(0.08, 0.08, to - from, grey, s * half, y + 1.1, (from + to) / 2); for (let z = from; z <= to; z += 5) box(0.08, 1.1, 0.08, grey, s * half, y + 0.55, z); } };
   if (kind === "carrier") {
-    g.add(hull(300, 44, 17, grey, 0.16));
-    // Flight deck with the angled landing strip overhanging to port, island to starboard.
-    const plan = new T.Shape([[-22, -150], [22, -150], [36, -60], [36, 60], [24, 150], [-24, 150], [-38, 70], [-38, -40]].map(([x, z]) => new T.Vector2(x, -z))), top = new T.ExtrudeGeometry(plan, { depth: 3, bevelEnabled: false }); top.rotateX(-Math.PI / 2); top.translate(0, 17, 0); g.add(new T.Mesh(top, deck));
-    box(1.2, 0.15, 270, white, 0, 20.05, 0); box(0.8, 0.15, 180, white, -14, 20.05, 40).rotation.y = 0.14; box(8, 0.15, 40, flag, 0, 20.06, -120);
-    for (const z of [60, 75, 90]) box(40, 0.15, 0.8, white, -8, 20.05, z);
-    box(12, 22, 40, grey, 28, 31, 10); box(9, 8, 22, dark, 28, 46, 8); box(2, 26, 2, dark, 28, 60, 4); box(16, 1.2, 5, dark, 28, 64, 4); box(4, 14, 4, dark, 28, 49, 24);
-    // Parked aircraft along the starboard edge.
-    for (let i = 0; i < 6; i++) { const p = new T.Group(); p.add(buildAircraft(jet)); p.scale.setScalar(1000); p.position.set(26 - (i % 2) * 3, 20.9, -110 + i * 17); p.rotation.y = 0.9; g.add(p); }
-  } else if (kind === "destroyer" || kind === "support") {
-    const tanker = kind === "support", L = tanker ? 190 : 156, beam = tanker ? 26 : 19;
-    g.add(hull(L, beam, tanker ? 11 : 9, grey));
-    box(beam * 0.7, tanker ? 12 : 9, L * 0.26, grey, 0, tanker ? 17 : 13.5, tanker ? L * 0.3 : -L * 0.08); box(beam * 0.5, 7, L * 0.12, dark, 0, tanker ? 26 : 21, tanker ? L * 0.3 : -L * 0.1);
-    box(1.6, 18, 1.6, dark, 0, 32, tanker ? L * 0.3 : -L * 0.1); box(9, 1, 3, dark, 0, 38, tanker ? L * 0.3 : -L * 0.1);
-    if (tanker) { for (const z of [-50, -15, 20]) { box(2, 22, 2, dark, 0, 22, z); box(18, 1.2, 1.2, dark, 0, 31, z); } box(beam * 0.9, 0.3, L * 0.2, flag, 0, 11.2, -L * 0.3); }
-    else { const gun = box(5, 3.5, 6, dark, 0, 10.8, -L * 0.33); gun.name = "gun"; const barrel = new T.Mesh(new T.CylinderGeometry(0.35, 0.35, 9, 8), dark); barrel.rotation.x = Math.PI / 2; barrel.position.set(0, 11.5, -L * 0.33 - 6); g.add(barrel); box(10, 1.5, 16, dark, 0, 9.8, -L * 0.2); box(beam * 0.75, 6, L * 0.14, grey, 0, 12, L * 0.2); box(beam, 0.3, 26, deck, 0, 9.2, L * 0.38); box(3, 0.3, 26, flag, 0, 9.25, L * 0.38); }
+    const h = shipHull(292, 42, 17, 0, 0.86, 0.34); put(h.side, plate);
+    // Flight deck with the angled strip overhanging to port, and a ski-jump at the bow.
+    const outline: [number, number][] = [[-13, -150], [13, -150], [22, -118], [36, -60], [37, 62], [25, 150], [-24, 150], [-38, 72], [-38, -40], [-22, -112]], plan = new T.Shape(outline.map(([x, z]) => new T.Vector2(x, -z)));
+    const top = new T.ExtrudeGeometry(plan, { depth: 2.6, bevelEnabled: false }); top.rotateX(-Math.PI / 2); top.translate(0, 17.4, 0);
+    const bow: [number, number, number][] = []; for (let i = 0; i <= 10; i++) { const z = -112 - i * 3.9, half = z > -118 ? 22 : 22 - (9 * (-118 - z)) / 32; bow.push([half, 20.02 + ramp(-z), z]); }
+    const p: number[] = [], index: number[] = []; for (const [x, y, z] of bow) p.push(-x, y, z, x, y, z, -x, 17.4, z, x, 17.4, z);
+    for (let i = 0; i < 10; i++) { const a = i * 4, b = a + 4; index.push(a, a + 1, b, a + 1, b + 1, b, a, b, a + 2, b, b + 2, a + 2, a + 1, a + 3, b + 1, b + 1, a + 3, b + 3); } index.push(40, 41, 42, 41, 43, 42);
+    const lip = new T.BufferGeometry(); lip.setAttribute("position", new T.Float32BufferAttribute(p, 3)); lip.setIndex(index); const jump = lip.toNonIndexed(); jump.computeVertexNormals();
+    put(top, flight); put(jump, flight);
+    // Hangar openings, sponsons and galleries under the deck edge.
+    for (const z of [-34, 46]) { box(0.6, 8, 19, black, 21.6, 11, z); box(13, 1, 17, flight, 30, 20.1, z).name = "lift"; }
+    for (const s of [1, -1]) { box(3, 2.6, 190, dark, s * 21, 15.4, 8); for (const z of [-92, -20, 70, 118]) { box(7, 2, 11, grey, s * 23, 13.4, z); ciws(s * 25, 14.4, z); } for (let i = 0; i < 5; i++) boat(s * 21.8, 11.4, -70 + i * 26); }
+    // Islands: the hostile ship has one long block with a funnel, the friendly one two separate towers.
+    if (red) {
+      tower(13, 14, 52, 29, 20, 12, 0.06); tower(11.5, 10, 34, 29, 34, 8, 0.12); tower(9, 5, 15, 29, 44, 2, 0.1); box(11.8, 1.3, 13, glass, 29, 46.6, 1.2); tower(8.5, 11, 13, 29, 44, 20, 0.22, dark); box(6, 0.6, 9, black, 29, 55.1, 20);
+      put(new T.CylinderGeometry(4.4, 4.8, 7, 20), white, 29, 52.5, 3); pole(0.9, 20, 29, 65, 3); for (const y of [60, 65, 70]) box(9 - (y - 60) * 0.5, 0.35, 0.5, dark, 29, y, 3); for (const s of [1, -1]) for (const z of [-12, 32]) box(0.5, 5, 6, white, 29 + s * 6.6, 38, z);
+    } else for (const z of [-14, 40]) {
+      tower(12, 13, 26, 29.5, 20, z, 0.1); tower(9.5, 8, 17, 29.5, 33, z, 0.16); box(10.6, 1.4, 14, glass, 29.5, 39.6, z - 1.6); tower(6, 9, 7, 29.5, 41, z + 2, 0.3, grey); if (z < 0) { put(new T.CylinderGeometry(3.6, 3.8, 2.2, 20), dark, 29.5, 51, z + 2); } else dish(2.9, 29.5, 52, z + 2);
+      pole(0.7, 16, 29.5, 58, z + 2); for (const y of [55, 59]) box(7, 0.3, 0.4, dark, 29.5, y, z + 2); box(3.6, 6, 5, black, 29.5, 43, z + 9);
+    }
+    // Aircraft and tractors parked to starboard, clear of the centre line that jets and the player land on.
+    const park = (x: number, z: number, yaw: number) => { const j = new T.Group(), craft = buildAircraft(jet); for (const flame of craft.userData.engines as T.Sprite[]) flame.removeFromParent(); j.add(craft); j.scale.setScalar(1000 / 3.2 * 1.25); j.position.set(x, 21.5, z); j.rotation.y = yaw; g.add(j); };
+    for (let i = 0; i < 5; i++) park(24, -98 + i * 15, 0.85); for (let i = 0; i < 4; i++) park(26, 78 + i * 15, 0.7);
+    for (const [x, z] of [[17, 62], [18, -28], [14, 100]]) { box(1.8, 1.2, 3.4, finish(Finish.Plain, 0xc9a21c, 0.6, 0), x, 20.8, z); }
+    rails(37.6, 20, -36, 60);
+  } else if (kind === "destroyer") {
+    const L = 156, h = shipHull(L, 19.5, 7.6, 3.6, 0.88, 0.42), y = (z: number) => h.deckAt(z); put(h.side, plate); put(h.deck, deck);
+    // Main gun, vertical launch cells, bridge block with fixed radar faces, funnels, hangar and helicopter deck.
+    put(new T.SphereGeometry(2.7, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2).scale(1, 0.95, 1.25), grey, 0, y(-52), -52); put(new T.CylinderGeometry(0.22, 0.3, 8, 8).rotateX(Math.PI / 2 + 0.08), dark, 0, y(-52) + 1.7, -58);
+    box(9, 0.8, 11, dark, 0, y(-40) + 0.3, -40); for (let i = 0; i < 4; i++) for (let k = 0; k < 6; k++) box(1.5, 0.12, 1.3, black, -3 + i * 2, y(-40) + 0.76, -44.5 + k * 1.75);
+    tower(17, 7, 34, 0, 7.4, -14, 0.09); tower(14.5, 7.5, 20, 0, 14.4, -18, 0.18); box(13.2, 1.3, 11.5, glass, 0, 19.7, -20.5); tower(9, 5, 11, 0, 21.9, -16, 0.2, grey);
+    for (const s of [1, -1]) for (const z of [-23, -9]) { const face = box(3.6, 3.6, 0.3, finish(Finish.Plain, 0x9a9e98, 0.7, 0), s * 5.7, 17.4, z); face.rotation.y = s * (z < -15 ? -0.8 : 0.8) + (z < -15 ? Math.PI : 0); }
+    tower(5, 13, 6, 0, 26.5, -15, 0.55, grey); pole(0.5, 12, 0, 44, -15); for (const yy of [39, 43, 46]) box(8 - (yy - 39) * 0.6, 0.25, 0.4, dark, 0, yy, -15); dish(1.6, 0, 41, -15); dish(1.3, 4.6, 24, -8); dish(1.3, -4.6, 24, -8);
+    for (const z of [8, 27]) { tower(8.5, 8.5, 9.5, 0, 7.5 + 4, z, 0.25, grey); box(4.6, 1.1, 5, black, 0, 20.4, z); } tower(14, 4.4, 34, 0, 7.4, 17, 0.06); tower(15, 7, 17, 0, 7.4, 42, 0.05); box(11, 5, 0.3, black, 0, 10.1, 50.6);
+    box(17, 0.15, 25, finish(Finish.Deck, 0x34393d, 0.95, 0), 0, y(64) + 0.06, 64); put(new T.RingGeometry(5, 5.45, 40).rotateX(-Math.PI / 2), white, 0, y(64) + 0.2, 64); box(0.4, 0.06, 20, white, 0, y(64) + 0.17, 64);
+    ciws(0, 14.4, 40); ciws(0, y(-30), -31.5, -1); for (const s of [1, -1]) { boat(s * 8.2, 12.4, 12); for (let k = 0; k < 2; k++) { const tube = put(new T.CylinderGeometry(0.42, 0.42, 6, 10).rotateX(Math.PI / 2 - 0.25), dark, s * 3.4, 13.4, 16 + k * 1.2); tube.rotation.y = s * 0.9; } }
+    rails(8.6, 7.6, 2, 74); rails(7, y(-60), -58, -36); box(0.12, 0.12, 24, dark, 0, 34, 2).rotation.x = -0.25;
+    if (red) box(4, 0.06, 6, finish(Finish.Plain, 0xa3222a, 0.8, 0), 0, y(64) + 0.18, 73);
+  } else if (kind === "support") {
+    const L = 190, h = shipHull(L, 26, 10, 3.4, 0.9, 0.3), y = (z: number) => h.deckAt(z); put(h.side, plate); put(h.deck, deck);
+    // Bridge aft, cranes and replenishment gantries over the tank deck, helicopter deck at the stern.
+    tower(22, 9, 36, 0, 10, 48, 0.05); tower(20, 8, 24, 0, 19, 46, 0.08); tower(18, 5, 13, 0, 27, 41, 0.08); box(18.6, 1.5, 11.5, glass, 0, 29.6, 39.8); tower(7, 10, 8, 0, 27, 56, 0.2, dark); box(4.6, 0.8, 5, black, 0, 37.2, 56); pole(0.6, 15, 0, 39, 41); box(8, 0.3, 0.4, dark, 0, 42, 41); dish(1.7, 0, 34, 42);
+    for (const z of [-56, -30, -4, 18]) { for (const s of [1, -1]) { box(1.3, 19, 1.3, grey, s * 6.5, y(z) + 9.5, z); const arm = box(12, 0.8, 0.9, grey, s * 11, y(z) + 17, z); arm.rotation.z = s * 0.18; } box(14, 1.3, 1.6, grey, 0, y(z) + 18.4, z); }
+    for (let k = 0; k < 5; k++) { put(new T.CylinderGeometry(0.4, 0.4, 88, 8).rotateX(Math.PI / 2), k % 2 ? white : dark, -4 + k * 2, y(0) + 1.4, -18); } for (const z of [-44, -18, 8]) { box(18, 1.6, 9, grey, 0, y(z) + 0.8, z); }
+    box(22, 0.15, 24, finish(Finish.Deck, 0x34393d, 0.95, 0), 0, y(80) + 0.06, 79); put(new T.RingGeometry(5.4, 5.9, 40).rotateX(-Math.PI / 2), white, 0, y(80) + 0.2, 79); ciws(0, y(-78), -76, -1);
+    for (const s of [1, -1]) for (let k = 0; k < 2; k++) boat(s * 11.6, 17.5, 40 + k * 11); rails(12.4, 10, -20, 92);
   } else {
-    const body = new T.Mesh(new T.CapsuleGeometry(5.5, 100, 8, 16), dark); body.rotation.x = Math.PI / 2; body.position.y = -1.2; g.add(body);
-    box(4.5, 9, 16, dark, 0, 8, -12); box(14, 0.6, 4, dark, 0, 9.5, -14); box(0.5, 7, 0.5, dark, 0, 15, -10); box(1, 7, 9, dark, 0, 5, 50);
+    const skin = finish(Finish.Hull, 0x23272a, 0.7, 0.05), body = fuselage([[0, 0.02, 0], [0.01, 0.42, 0], [0.03, 0.7, 0], [0.07, 0.92, 0], [0.12, 1, 0], [0.7, 1, 0], [0.82, 0.82, 0.3], [0.92, 0.5, 0.8], [1, 0.08, 1.2]], 112, 11.4, 11, 28);
+    put(body, skin, 0, -1.4, 0); const sail = aerofoil([[0, -21], [8.4, -18.6], [8.4, -7.4], [0, -4.6]], 0.26); sail.rotateZ(Math.PI / 2); put(sail, skin, 0, 3, 0); for (const s of [1, -1] as const) put(aerofoil([[0, -15.5], [7.6, -14], [7.6, -11.8], [0, -11.4]], 0.09, s), skin, 0, 9, 0);
+    const rudder = aerofoil([[0, 40], [7.6, 45], [7.6, 50], [0, 51]], 0.1); rudder.rotateZ(Math.PI / 2); put(rudder, skin, 0, 0.5, 0); for (const [x, z, t] of [[0.3, -15, 8], [-0.2, -13, 6], [0.1, -11, 9.5]]) pole(0.18, t, x, 11 + t / 2, z, dark); box(3.4, 0.1, 40, finish(Finish.Deck, 0x1c1f21, 0.95, 0), 0, 4.08, 14);
   }
-  g.scale.setScalar(0.001 * SCALE);
+  bake(g, `ship-${kind}-${side}`); g.scale.setScalar(0.001 * SCALE);
   return g;
 }
 
@@ -75,8 +115,8 @@ export interface Group { spec: GroupSpec; ships: Ship[]; centre: T.Vector3; east
 /** Carrier circuit in deck metres [right, up, ahead] at `t` seconds into the 146 s loop: catapult, climb, downwind, final, trap. */
 function circuit(t: number): [number, number, number] {
   const speed = 90, r = 600, top = 140 + speed * 20, down = (top + 1800) / speed, arc = (Math.PI * r) / speed;
-  if (t < 6) return [0, 21.6, -60 + 200 * (t / 6) ** 2];
-  t -= 6; if (t < 20) return [0, 21.6 + t * 14, 140 + speed * t];
+  if (t < 6) { const ahead = -60 + 200 * (t / 6) ** 2; return [0, 21.6 + ramp(ahead), ahead]; }
+  t -= 6; if (t < 20) return [0, 21.6 + ramp(140) + t * (14 - ramp(140) / 20), 140 + speed * t];
   t -= 20; if (t < arc) { const a = (t / arc) * Math.PI; return [-r + r * Math.cos(a), 301.6, top + r * Math.sin(a)]; }
   t -= arc; if (t < down) return [-2 * r, 301.6, top - speed * t];
   t -= down; if (t < arc) { const a = (t / arc) * Math.PI; return [-r - r * Math.cos(a), 301.6 - 180 * (t / arc), -1800 - r * Math.sin(a)]; }

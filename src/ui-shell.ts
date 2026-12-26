@@ -109,7 +109,7 @@ export class Shell {
         const row = document.createElement("div"); row.className = "menu-toggles"; b.append(row);
         move(row, "gear", "torch", "assist");
         b.insertAdjacentHTML("beforeend", `<div class="menu-fields">
-          <label class="field">WORLD<select id="flight-world"><option value="explore">Explore</option><option value="patrol">Patrol</option></select></label>
+          <label class="field">WORLD<select id="flight-world"><option value="patrol">Armed · weapons, fleets, raids</option><option value="explore">Peaceful · sightseeing</option></select></label>
           <label class="field">WEATHER<select id="weather"><option value="calm">Calm</option><option value="breeze">Crosswind</option><option value="rain">Showers</option><option value="storm">Thunderstorm</option></select></label>
           <label class="field">LIVERY<select id="livery"><option value="ceramic">Ceramic</option><option value="ocean">Atlantic · 1 course</option><option value="ember">Ember · 3 courses</option></select></label>
         </div><div class="flight-checks">

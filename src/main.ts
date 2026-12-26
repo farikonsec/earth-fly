@@ -83,6 +83,7 @@ import {FlightRecord,ghostJet} from "./flight-record";
 import {weatherAt, type Sky} from "./weather";
 import { LITE } from "./device";
 import { atmosphere } from "./atmosphere";
+import { SKY } from "./military";
 import { SunShade } from "./sun-shade";
 import { DEPTH_FAR, DEPTH_NEAR, REVERSED_DEPTH } from "./depth";
 import { add, mul, len, type V } from "./vector";
@@ -137,6 +138,9 @@ let handlingWeight = 0;
 let controlStyle: ControlStyle = 'game', motionEffects = !matchMedia('(prefers-reduced-motion: reduce)').matches;
 let enginePower=0,boostPower=0,assistPush=0;
 let sky:Sky='calm', weather=weatherAt(sky,state.p,0,0,0), patrol=false;
+/** The world the player picked: armed by default. Missions may switch it for a while; `restoreWorld` puts it back. */
+let armedWorld=(()=>{try{return localStorage.getItem('earth-fly-world')!=='explore';}catch{return true;}})();
+const restoreWorld=()=>setPatrol(armedWorld);
 let director=false, nextCut=0, autoCut=false;
 function setPatrol(enabled:boolean) {
   patrol=enabled;
@@ -1489,7 +1493,8 @@ function draw(dt: number) {
   // The blast pass needs the terrain's depth to char the ground and hide the cloud behind hills, so keep it while a blast is in range.
   if(!postFrame.nuke)renderer.clearDepth();
   if(replayAt<0)ship.quaternion.copy(rotation);
-  shipSky.intensity = appearance.shipSky;
+  shipSky.intensity = appearance.shipSky;shipSky.position.copy(up);
+  SKY.milUp.value.copy(up);SKY.milHorizon.value.copy(groundHaze).multiplyScalar(.8);SKY.milZenith.value.setRGB(.13,.27,.5).multiplyScalar(appearance.shipSky*.55);SKY.milGround.value.setRGB(.075,.085,.07).multiplyScalar(appearance.shipSky*.55);SKY.milNight.value=1-T.MathUtils.smoothstep(up.dot(lightDir),-.1,.05);
   const hovering = keys.has("r") || assist;
   ship.userData.update({
     throttle: state.status === "impact" ? 0 : deliveredThrottle,
@@ -2382,7 +2387,7 @@ function toggleSuper(goal:'free'|'orbit'|'descent'='free'){
 $('super-toggle').onclick=()=>toggleSuper();$('climb-orbit').onclick=()=>toggleSuper('orbit');$('descend-world').onclick=()=>toggleSuper('descent');
 select('super-speed').onchange=()=>{supercruise.targetSpeed=Number(select('super-speed').value);};
 $('practice-start').onclick=()=>{setPatrol(true);stopTour();timeRate=1;select('warp').value='1';if(state.status!=='flying')toggleSuper();combat.start(new T.Vector3(...state.p),rotation,new T.Vector3(...state.v));paused=false;renderer.domElement.focus({preventScroll:true});};
-$('practice-stop').onclick=()=>setPatrol(false);$('lock-target').onclick=()=>combat.select(new T.Vector3(...state.p),weaponAim);$('drop-nuke').onclick=dropNuke;
+$('practice-stop').onclick=()=>{restoreWorld();if(patrol)combat.startPatrol(new T.Vector3(...state.p),rotation,new T.Vector3(...state.v));};$('lock-target').onclick=()=>combat.select(new T.Vector3(...state.p),weaponAim);$('drop-nuke').onclick=dropNuke;
 for(const [id,missile]of [['fire-gun',false],['fire-missile',true]] as const){const b=$(id);b.onpointerdown=e=>{if(missile)missileHeld=true;else gunHeld=true;b.setPointerCapture(e.pointerId);};b.onpointerup=b.onpointercancel=b.onlostpointercapture=()=>{if(missile)missileHeld=false;else gunHeld=false;};b.onclick=e=>{if(e.detail===0)combat.fire(new T.Vector3(...state.p),new T.Vector3(...state.v),weaponAim,missile);};}
 combat.ground=p=>surface.radiusM(inertialToBody(p.toArray() as V,state.t,EARTH.rotation))/1000;
 combat.event=kind=>{if(kind==='enemyGun')return;audio.weaponCue(kind==='kill'||kind==='damage'||kind==='down'?'hit':kind==='wave'?'lock':kind);if(kind==='kill'){fx.flash=Math.min(.5,fx.flash+.22);fx.shake=1;}else if(kind==='down'){fx.flash=.7;fx.shake=1.6;}else if(kind==='damage')fx.shake=Math.max(fx.shake,.8);else if(kind==='hit')fx.shake=Math.max(fx.shake,.35);};
@@ -2394,7 +2399,7 @@ for(const id of ['tour-button','summits-button','radar-contacts'])$(id).addEvent
 let courseRequest=0;
 /** Puts the aircraft at a mission start and arms its gates. */
 async function startMission(m:typeof MISSIONS[number]){
- stopReplay();setPatrol(false);ops.id='';missions.stop();paused=true;
+ stopReplay();restoreWorld();hunt.stop();ops.id='';missions.stop();paused=true;
  const ticket=++courseRequest;
  clearPilot();
  timeRate=effectiveRate=1;select('warp').value='1';
@@ -2458,7 +2463,7 @@ const shell=new Shell({
  steer:(x,y)=>{touchAim.set(x,y);if(replayAt>=0 && (x||y))stopReplay();},
  paused:()=>paused,setPaused:v=>{if(v)clearPilot();paused=v;sync();},
  activity:()=>missions.active?'mission':ops.id?'operation':tour&&!tour.completed?'tour':combat.active&&!combat.persistent?'dogfight':supercruise.active?'superspeed':null,
- endActivity:()=>{stopReplay();if(missions.active){missions.stop();flightMap.span=3;flightMap.gates=[];}if(ops.id)setPatrol(false);stopTour();if(combat.active&&!combat.persistent)$('practice-stop').click();stopSuper();},
+ endActivity:()=>{stopReplay();if(missions.active){missions.stop();flightMap.span=3;flightMap.gates=[];}if(ops.id){ops.id='';ops.status='idle';hunt.stop();restoreWorld();}stopTour();if(combat.active&&!combat.persistent)$('practice-stop').click();stopSuper();},
 });
 
 // The logbook lives on this device. Keep the original calm-course records.
@@ -2513,14 +2518,15 @@ select('weather').onchange=()=>{
 };
 select('flight-world').onchange=()=>{
   if(missions.active){missions.stop();flightMap.span=3;}
-  setPatrol(select('flight-world').value==='patrol');
+  armedWorld=select('flight-world').value==='patrol';restoreWorld();
+  try{localStorage.setItem('earth-fly-world',armedWorld?'patrol':'explore');}catch{}
 };
 input('director').onchange=()=>{director=input('director').checked;nextCut=state.t+1;};
 select('livery').onchange=()=>{
   const name=select('livery').value;ship.userData.paint(name);
   try{localStorage.setItem('earth-fly-paint',name);}catch{}
 };
-setPatrol(false);
+restoreWorld();
 refreshCareer();
 try{
   const paint=localStorage.getItem('earth-fly-paint');
