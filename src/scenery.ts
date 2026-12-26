@@ -71,7 +71,23 @@ export class Scenery {
     const data = await r.json();
     if (data.version !== 1) throw Error("Unsupported scenery");
     this.features = data.features;
-    for (const f of this.features) {
+    this.own = data.features;
+    this.index = new GeoIndex(this.features);
+    this.createMask();
+    this.ready = true;
+  }
+  /** This map's own features; the caller adds other regions to `features`. */
+  private own: Feature[] = [];
+  /** True once lake levels, water and trees stand on the measured relief. */
+  settled = false;
+  /**
+   * Lake levels are read from the shoreline and trees from the slope below them, so both wait for the regional
+   * elevation tiles. Until then the lakes have no level and simply follow the terrain.
+   */
+  settle() {
+    if (this.settled || !this.ready) return false;
+    this.settled = true;
+    for (const f of this.own) {
       if (f.kind === "water" && !Number.isFinite(f.elevation)) {
         const samples = f.ring
           .filter(
@@ -82,16 +98,11 @@ export class Scenery {
         f.elevation = samples[Math.floor(samples.length * 0.25)] ?? 0;
       }
     }
-    this.index = new GeoIndex(this.features);
-    this.terrain.waterLevel = (lat, lon) => {
-      const f = this.index.at(lat, lon, "water");
-      return f ? f.elevation! : null;
-    };
     this.terrain.revision++;
-    this.createMask();
+    this.terrain.generation++;
     this.buildWater();
     this.buildForest();
-    this.ready = true;
+    return true;
   }
   private position(lon: number, lat: number, height: number) {
     return new T.Vector3(...latLonToDir(lat, lon))
@@ -125,7 +136,7 @@ export class Scenery {
         "float lakeF=.02+.98*pow(1.-abs(dot(normal,normalize(vViewPosition))),5.);outgoingLight=mix(outgoingLight*vec3(.55,.82,.86),waterSky*1.35,lakeF*.92);\n#include <opaque_fragment>",
       );
     };
-    for (const f of this.features) {
+    for (const f of this.own) {
       if (f.kind !== "water") continue;
       const origin = f.ring[0],
         scaleX = 111.195 * Math.cos((origin[1] * Math.PI) / 180),
@@ -157,7 +168,7 @@ export class Scenery {
       metalness: 0.05,
       side: T.DoubleSide,
     });
-    for (const f of this.features) {
+    for (const f of this.own) {
       if (f.kind !== "river") continue;
       const positions: number[] = [],
         indices: number[] = [];
@@ -232,7 +243,7 @@ export class Scenery {
     };
     const candidates: { lon: number; lat: number; seed: number }[] = [];
     const used = new Set<string>();
-    for (const f of this.features) {
+    for (const f of this.own) {
       if (f.kind !== "forest") continue;
       const xs = f.ring.map((p) => p[0]),
         ys = f.ring.map((p) => p[1]),

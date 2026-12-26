@@ -14,18 +14,50 @@ export class SatelliteImagery {
  /** Extra zoom levels packed into the same footprint: 1 fetches a 6x6 block one level sharper. The shader still sees a 3x3 atlas. */
  boost=0;
  private cache=new Map<string,ImageBitmap>();private request=0;private lastAttempt=0;
+ private partial=false;
+ private async tile(z:number,x:number,y:number){
+  const key=z+'/'+y+'/'+x;
+  let im=this.cache.get(key);
+  if(!im){
+   const url='https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/'+key;
+   const r=await fetch(url,{signal:AbortSignal.timeout(4500)});
+   if(!r.ok)throw Error('Imagery '+r.status);
+   im=await createImageBitmap(await r.blob());
+   this.cache.set(key,im);this.loaded++;
+  }
+  return im;
+ }
  async warm(lat:number,lon:number,alt:number,speed:number,force=false){
   if(this.busy||!this.network||Math.abs(lat)>84.8||(!force&&performance.now()-this.lastAttempt<1200))return;
   const z=this.fixedZoom??satelliteZoom(alt,speed,lat),n=2**z,m=mercator(lat,lon,z),origin={x:Math.floor(m.x)-1,y:Math.max(0,Math.min(n-3,Math.floor(m.y)-1)),z};
-  if(this.origin&&this.origin.z===z&&Math.abs(m.x-(this.origin.x+1.5))<.65&&Math.abs(m.y-(this.origin.y+1.5))<.65)return;
+  if((!this.partial||performance.now()-this.lastAttempt<15000)&&this.origin&&this.origin.z===z&&Math.abs(m.x-(this.origin.x+1.5))<.65&&Math.abs(m.y-(this.origin.y+1.5))<.65)return;
   this.lastAttempt=performance.now();this.busy=true;const request=++this.request;
   const k=2**this.boost,side=3*k,zz=z+this.boost,nn=n*k,canvas=new OffscreenCanvas(768*k,768*k),ctx=canvas.getContext('2d')!;
   try{
-   let cursor=0;const worker=async()=>{while(cursor<side*side){const i=cursor++,x=((origin.x*k+i%side)%nn+nn)%nn,y=origin.y*k+Math.floor(i/side),key=`${zz}/${y}/${x}`;let im=this.cache.get(key);
-    if(!im){const r=await fetch(`https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${key}`,{signal:AbortSignal.timeout(7000)});if(!r.ok)throw Error(`Imagery ${r.status}`);im=await createImageBitmap(await r.blob());this.cache.set(key,im);this.loaded++;}
-    ctx.drawImage(im,i%side*256,Math.floor(i/side)*256,256,256);
-   }};const jobs=await Promise.allSettled(Array.from({length:3*k},worker));if(jobs.some(x=>x.status==='rejected'))throw Error('Satellite tile unavailable');if(request!==this.request)return;
-   this.previous?.dispose();this.previous=this.texture;this.previousOrigin=this.origin;this.texture=new T.CanvasTexture(canvas);this.texture.colorSpace=T.SRGBColorSpace;this.texture.anisotropy=8;this.origin=origin;this.fade=0;this.revision++;this.status='Esri World Imagery · satellite';
+   let cursor=0, partial=false;
+   const parents=new Map<string,Promise<ImageBitmap>>();
+   const worker=async()=>{
+    while(cursor<side*side){
+     const i=cursor++,col=i%side,row=Math.floor(i/side);
+     const x=((origin.x*k+col)%nn+nn)%nn,y=origin.y*k+row;
+     try{
+      const im=await this.tile(zz,x,y);
+      ctx.drawImage(im,col*256,row*256,256,256);
+     }catch{
+      // Crop just the missing quadrant. Siblings share a single parent request.
+      partial=true;
+      const px=x>>1,py=y>>1,key=px+'/'+py;
+      if(!parents.has(key))parents.set(key,this.tile(zz-1,px,py));
+      const im=await parents.get(key)!;
+      ctx.drawImage(im,(x%2)*im.width/2,(y%2)*im.height/2,im.width/2,im.height/2,col*256,row*256,256,256);
+     }
+    }
+   };
+   const jobs=await Promise.allSettled(Array.from({length:3*k},worker));
+   if(jobs.some(x=>x.status==='rejected'))throw Error('Satellite tile unavailable');
+   if(request!==this.request)return;
+   this.partial=partial;
+   this.previous?.dispose();this.previous=this.texture;this.previousOrigin=this.origin;this.texture=new T.CanvasTexture(canvas);this.texture.colorSpace=T.SRGBColorSpace;this.texture.anisotropy=8;this.origin=origin;this.fade=0;this.revision++;this.status=partial?'Esri World Imagery · mixed detail':'Esri World Imagery · satellite';
   }catch{this.failures++;this.status='Satellite unavailable · retained imagery / NASA base';}
   finally{this.busy=false;while(this.cache.size>54*k*k){const k=this.cache.keys().next().value!;this.cache.get(k)!.close();this.cache.delete(k);}}
  }

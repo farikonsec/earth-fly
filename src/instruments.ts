@@ -4,7 +4,7 @@ import type { FlightTelemetry } from "./flight";
 import type { Altimetry } from './altimetry';
 
 /** Values the HUD shows that are not part of the flight telemetry. */
-export interface HudExtras { altitude: number; throttle: number; boost: boolean; airbrake: boolean; fuel: number; damage: number; gear: boolean; touch: boolean }
+export interface HudExtras { altitude: number; throttle: number; boost: boolean; airbrake: boolean; fuel: number; damage: number; gear: boolean; touch: boolean; gate?:{lat:number;lon:number}; location?:{lat:number;lon:number} }
 
 const HUD = "#dffbe9", DIM = "rgba(223,251,233,.55)", FAINT = "rgba(223,251,233,.3)", WARN = "#ffb547", DANGER = "#ff5d5d", PLATE = "rgba(10,15,21,.72)";
 const FONT = '-apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,"Segoe UI",Roboto,sans-serif';
@@ -55,7 +55,7 @@ export class Instruments {
 
     // ---- flight-path marker (where the aircraft is actually going) ----------------------------------------------
     c.strokeStyle = HUD; c.fillStyle = HUD;
-    const velocity = new T.Vector3(...tele.airVelocity);
+    const velocity = new T.Vector3(...(tele.groundVelocity??tele.airVelocity));
     let mx = cx, my = cy;
     if (velocity.length() > 0.01) {
       const p = velocity.normalize().multiplyScalar(10).add(camera.position).project(camera);
@@ -79,6 +79,18 @@ export class Instruments {
     const hdg = String(Math.round(heading) % 360).padStart(3, "0");
     c.font = font(13, 600); c.textAlign = "center"; plate(c, cx - 22, top - 4, 44, 19); c.fillStyle = HUD; c.fillText(hdg, cx, top + 6);
     c.beginPath(); c.moveTo(cx - 4, top + 26); c.lineTo(cx, top + 31); c.lineTo(cx + 4, top + 26); c.stroke();
+
+    if(extra?.gate && extra.location){
+      // The gold diamond shares the map's next-gate colour. Pin it at the tape edge off scale.
+      const r=Math.PI/180, a=extra.location.lat*r, b=extra.gate.lat*r;
+      const dl=(extra.gate.lon-extra.location.lon)*r;
+      const course=Math.atan2(Math.sin(dl)*Math.cos(b),Math.cos(a)*Math.sin(b)-Math.sin(a)*Math.cos(b)*Math.cos(dl))/r;
+      const offset=((course-heading+540)%360)-180;
+      const dx=T.MathUtils.clamp(offset*perHdg,8-tapeW/2,tapeW/2-8);
+      c.save();c.translate(cx+dx,top+21);c.fillStyle="#ffda7a";c.strokeStyle="#342615";
+      c.beginPath();c.moveTo(0,-6);c.lineTo(5,0);c.lineTo(0,6);c.lineTo(-5,0);c.closePath();c.fill();c.stroke();
+      c.restore();
+    }
 
     // ---- speed and altitude ---------------------------------------------------------------------------------------
     // Speed reads in km/h (km/s in space), altitude in metres; each carries its name and unit so they never mix up.

@@ -87,30 +87,22 @@ void main(){
  * Web Mercator). Static composite, not live. Absent tiles simply stay dark.
  */
 export async function loadNightLights(zoom = 4, signal?: AbortSignal): Promise<T.DataTexture | null> {
-  const n = 2 ** zoom, size = n * 256, canvas = new OffscreenCanvas(size, size), ctx = canvas.getContext("2d", { willReadFrequently: true })!;
-  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, size, size);
-  let cursor = 0, loaded = 0;
-  const worker = async () => {
-    while (cursor < n * n) {
-      const i = cursor++, x = i % n, y = Math.floor(i / n);
-      try {
-        const r = await fetch(`https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_CityLights_2012/default/2012-01-01/GoogleMapsCompatible_Level8/${zoom}/${y}/${x}.jpg`, { signal: signal ?? AbortSignal.timeout(20000) });
-        if (!r.ok) continue;
-        const image = await createImageBitmap(await r.blob());
-        ctx.drawImage(image, x * 256, y * 256); image.close(); loaded++;
-      } catch { /* tile stays dark */ }
-    }
-  };
-  await Promise.all(Array.from({ length: 8 }, worker));
-  if (loaded < n * n * 0.5) return null;
-  const data = new Uint8Array(size * size);
-  for (let row = 0; row < size; row += 256) {
-    const strip = ctx.getImageData(0, row, size, 256).data;
-    for (let i = 0, o = row * size; i < strip.length; i += 4, o++) {
-      // The composite carries a dark blue land/ocean tint; keep only emitted warm light.
-      data[o] = Math.max(0, Math.min(255, (strip[i] * 0.6 + strip[i + 1] * 0.5 - strip[i + 2] * 0.35 - 14) * 1.7));
-    }
-  }
+  if (signal?.aborted) return null;
+  const size = 256 * 2 ** zoom;
+  const data = await new Promise<Uint8Array | null>((resolve) => {
+    const worker = new Worker(new URL("./lights.worker.ts", import.meta.url), {type:"module"});
+    const done = (value: Uint8Array | null) => {
+      signal?.removeEventListener("abort", abort);
+      worker.terminate();
+      resolve(value);
+    };
+    const abort = () => done(null);
+    worker.onmessage = e => done(e.data);
+    worker.onerror = abort;
+    signal?.addEventListener("abort", abort, {once:true});
+    worker.postMessage(zoom);
+  });
+  if (!data) return null;
   const texture = new T.DataTexture(data, size, size, T.RedFormat, T.UnsignedByteType);
   texture.wrapS = T.RepeatWrapping; texture.minFilter = T.LinearMipmapLinearFilter; texture.magFilter = T.LinearFilter;
   texture.generateMipmaps = true; texture.anisotropy = 8; texture.unpackAlignment = 1; texture.needsUpdate = true;

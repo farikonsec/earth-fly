@@ -50,6 +50,7 @@ void main() {
 }`;
 
 export interface WashInput {
+  wind?:T.Vector3;
   /** Aircraft position in the Earth-fixed frame (km) and velocity relative to the ground (m/s, Earth-fixed axes). */
   body: T.Vector3; velocity: T.Vector3;
   /** Height of the water surface (m) and whether the aircraft is over water at all. */
@@ -96,6 +97,7 @@ export class JetWash {
     this.frame(input.body, input.water);
     const rel = input.body.clone().multiplyScalar(1000).sub(this.anchor.clone().multiplyScalar(R * 1000 + this.level));
     const jet = new T.Vector3(rel.dot(this.east), rel.dot(this.up), -rel.dot(this.north));
+    const driftX=input.wind?.dot(this.east)??0,driftZ=-(input.wind?.dot(this.north)??0);
     const v = new T.Vector3(input.velocity.dot(this.east), input.velocity.dot(this.up), -input.velocity.dot(this.north)), speed = Math.hypot(v.x, v.z);
     const belly = jet.y - 1.5, close = Math.max(0, 1 - belly / 30);
     this.intensity = input.over && belly > -1 ? close * close * (0.35 + 0.65 * input.throttle) * Math.min(1.4, speed / 70) : 0;
@@ -125,6 +127,7 @@ export class JetWash {
       const life = this.life[i], age = this.age[i] + dt; if (age >= life || this.pos[i * 3 + 1] < -0.3) continue;
       const k = this.kind[i], drag = Math.exp(-dt * (k ? 1.6 : 0.6));
       let vx = this.vel[i * 3] * drag, vy = this.vel[i * 3 + 1] * (k ? Math.exp(-dt * 1.2) : 1) - (k ? -0.15 : 9.81) * dt, vz = this.vel[i * 3 + 2] * drag;
+      vx+=driftX*(1-drag);vz+=driftZ*(1-drag);
       if (!Number.isFinite(vx + vy + vz)) continue;
       const j = n;
       this.pos[j * 3] = this.pos[i * 3] + vx * dt; this.pos[j * 3 + 1] = this.pos[i * 3 + 1] + vy * dt; this.pos[j * 3 + 2] = this.pos[i * 3 + 2] + vz * dt;

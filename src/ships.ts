@@ -1,3 +1,4 @@
+import { drapeFragment, drapeVertex } from "./depth";
 import * as T from "three";
 import { latLonToDir, bodyToInertial } from "./geo";
 import { EARTH } from "./earth";
@@ -20,8 +21,8 @@ export class Ships {
     const material = new T.MeshStandardMaterial({ vertexColors: true, roughness: 0.7, metalness: 0.1 });
     for (const type of Object.keys(VESSELS) as Vessel[]) { const g = vesselGeometry(type); g.scale(0.001, 0.001, 0.001); const m = new T.InstancedMesh(g, material, PER_TYPE); m.count = 0; m.frustumCulled = false; this.meshes.set(type, m); this.group.add(m); }
     const foam = new T.ShaderMaterial({ transparent: true, depthWrite: false, side: T.DoubleSide, uniforms: {},
-      vertexShader: "#include <common>\n#include <logdepthbuf_pars_vertex>\nvarying vec2 vUv;void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*instanceMatrix*vec4(position,1.);\n#include <logdepthbuf_vertex>\n}",
-      fragmentShader: "#include <common>\n#include <logdepthbuf_pars_fragment>\nvarying vec2 vUv;void main(){\n#include <logdepthbuf_fragment>\ngl_FragDepth-=log2(1.003)*logDepthBufFC*.5;gl_FragColor=vec4(vec3(.92),(1.-vUv.y)*(1.-vUv.y)*.38*(.4+.6*vUv.x));}" });
+      vertexShader: "#include <common>\n#include <logdepthbuf_pars_vertex>\nvarying vec2 vUv;void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*instanceMatrix*vec4(position,1.);\n"+drapeVertex(.003)+"\n}",
+      fragmentShader: "#include <common>\n#include <logdepthbuf_pars_fragment>\nvarying vec2 vUv;void main(){\n"+drapeFragment(.003)+"\ngl_FragColor=vec4(vec3(.92),(1.-vUv.y)*(1.-vUv.y)*.38*(.4+.6*vUv.x));}" });
     this.wake = new T.InstancedMesh(wakeGeometry(), foam, PER_TYPE * 5); this.wake.count = 0; this.wake.frustumCulled = false; this.group.add(this.wake);
     this.group.visible = false;
   }

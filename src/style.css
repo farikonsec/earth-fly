@@ -562,10 +562,10 @@ dialog b {
   pointer-events: none;
   background: linear-gradient(
     to bottom,
-    #0005,
-    transparent 28%,
-    transparent 65%,
-    #02080db3
+    #0002,
+    transparent 16%,
+    transparent 80%,
+    #02080d59
   );
 }
 #instruments {

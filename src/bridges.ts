@@ -12,7 +12,9 @@ import type { V } from "./vector";
 interface Opening { x0: number; x1: number; top: (x: number) => number; index: number }
 interface Capsule { a: T.Vector3; b: T.Vector3; r: number }
 interface Box { min: T.Vector3; max: T.Vector3 }
-export interface BridgeEvent { type: "hit" | "under"; bridge: Bridge; opening?: number; clearance?: number }
+/** The narrowest crossings have no level, wing-clear slot for this airframe. */
+export const flyovers=new Set(["westminster","richmond-rail","richmond","twickenham"]);
+export interface BridgeEvent { type: "hit" | "under" | "over"; bridge: Bridge; opening?: number; clearance?: number }
 export interface Bridge {
   spec: BridgeSpec; a: [number, number]; b: [number, number];
   centre: T.Vector3; X: T.Vector3; Y: T.Vector3; Z: T.Vector3; length: number; width: number; water: number; revision?: number;
@@ -76,7 +78,7 @@ export class Bridges {
   private material = new T.MeshStandardMaterial({ vertexColors: true, roughness: 0.78, metalness: 0.08 });
   private lampMaterial = new T.MeshStandardMaterial({ color: 0x2a2620, emissive: new T.Color(1, 0.78, 0.45), emissiveIntensity: 0 });
   private gateMaterial = new T.MeshBasicMaterial({ color: new T.Color(0.4, 1, 0.65).multiplyScalar(2.2), transparent: true, opacity: 0.85, depthWrite: false, toneMapped: false, side: T.DoubleSide });
-  group = new T.Group(); private gate: T.Mesh | null = null;
+  group = new T.Group(); private gateId:string|null=null; private gate: T.Mesh | null = null;
   constructor(private terrain: Terrain) { this.group.name = "Bridges"; }
   async load() {
     const data = await (await fetch("scenery/bridges.json")).json(), geo = data.bridges as Record<string, { a: [number, number]; b: [number, number]; width: number }>;
@@ -238,6 +240,7 @@ export class Bridges {
     const group = new T.Group(), mesh = new T.Mesh(geo, this.material); group.add(mesh); group.scale.setScalar(0.001);
     if (lamps.length) { b.lamps = new T.Mesh(mergeGeometries(lamps.map((g) => g.toNonIndexed()), false), this.lampMaterial); group.add(b.lamps); }
     b.group = group; this.group.add(group);
+    if(this.gateId===s.id)this.showGate(s.id);
   }
   private towerBridge(b: Bridge, lay: ReturnType<typeof layout>, parts: T.BufferGeometry[]) {
     const s = b.spec, half = b.width / 2, stone = s.colour, blue = s.trim, white = 0xf3f1ea;
@@ -249,8 +252,22 @@ export class Bridges {
       // Corner turrets with pointed caps, and the central pyramid roof.
       for (const dx of [-tx, tx]) for (const dz of [-tz, tz]) { parts.push(tint(new T.CylinderGeometry(2.4, 2.6, top + 6 - 14, 10).translate(t.x + dx, (top + 6 + 14) / 2, dz), stone, 1.05)); parts.push(tint(new T.ConeGeometry(2.8, 6.5, 10).translate(t.x + dx, top + 9.2, dz), 0x5d6670)); }
       parts.push(tint(new T.ConeGeometry(Math.min(tx, tz) * 1.05, roof - top, 4).rotateY(Math.PI / 4).translate(t.x, (roof + top) / 2, 0), 0x56606a));
-      // Gothic window bands.
-      for (const y of [22, 32, 42]) for (const side of [-1, 1]) parts.push(tint(box(t.x - tx * 0.7, t.x + tx * 0.7, y, y + 4.5, side * tz - 0.3, side * tz + 0.3), 0x3a3f46));
+      // Recessed lancets, limestone dressings and a tide-stained plinth.
+      for(const side of [-1,1]){
+        const z=side*tz;
+        const band=(x:number,w:number,y:number,h:number,r:number,colour:number)=>
+          parts.push(tint(box(t.x+x-w,t.x+x+w,y,y+h,z-r,z+r),colour));
+        band(0,tx,.1,3.6,.3,0x82796d);
+        for(const y of [4,15,29,40,51])band(0,tx+.2,y,.76,.62,0xe5dcc4);
+        for(const x of [-7.1,0,7.1])band(x,.51,15.5,35.5,.48,0xdcd1ba);
+        for(const y of [20,32,43])for(const x of [-5,-2.2,2.2,5]){
+          band(x,.96,y,4.7,.19,0x303b45);
+          band(x,.105,y,4.7,.28,0xb6ae9c);
+          band(x,1.22,y-.33,.35,.41,0xf2e8d4);
+          for(const sign of [-1,1])parts.push(tint(rod(new T.Vector3(t.x+x+sign*1.2,y+4.55,z+.3*side),
+            new T.Vector3(t.x+x,y+5.9,z+.3*side),.2,4),0xe9ddc6));
+        }
+      }
     }
     // High-level walkways, 42 m above high water.
     const yw = 42 + s.tide;
@@ -302,20 +319,41 @@ export class Bridges {
     return ring(b.outline) && !b.holes.some(ring);
   }
   /** Collision and fly-under detection between two body-frame positions (km). */
-  check(prev: T.Vector3, cur: T.Vector3): BridgeEvent[] {
+  check(prev: T.Vector3, cur: T.Vector3, bank = 0): BridgeEvent[] {
     const out: BridgeEvent[] = [];
     for (const b of this.list) {
-      if (!b.group) continue;
+      if (!b.group || Math.abs(cur.dot(b.centre)-R)>2) continue;
       const p = this.local(b, cur); if (Math.abs(p.z) > 600 || Math.abs(p.x) > b.length / 2 + 50) continue;
       const q = this.local(b, prev), A = AIRFRAME;
-      // The drawn airframe, wings level and crossing square to the bridge: belly, fin, mid-wings and both winglets.
-      const pts = [[0, 0], [0, -A.belly], [0, A.fin], [-8, -0.8], [8, -0.8], [-A.tip, A.tipLow], [A.tip, A.tipLow], [-A.tip, A.tipHigh], [A.tip, A.tipHigh]].map(([dx, dy]) => new T.Vector3(p.x + dx, p.y + dy, p.z));
-      const across = Math.abs(p.z) < b.width / 2 + 4;
-      if (across && pts.some((v) => this.insideBody(b, v.x, v.y))) { out.push({ type: "hit", bridge: b }); continue; }
+      // Rotate the silhouette in the bridge plane. Reverse the lateral axis for return passes.
+      const sin = Math.sin(bank), cos = Math.cos(bank), side = p.z > q.z ? -1 : 1;
+      const pts = [[0, 0], [0, -A.belly], [0, A.fin], [-8, -0.8], [8, -0.8], [-A.tip, A.tipLow], [A.tip, A.tipLow], [-A.tip, A.tipHigh], [A.tip, A.tipHigh]].map(([dx, dy]) => new T.Vector3(p.x + side * (dx*cos - dy*sin), p.y + dx*sin + dy*cos, p.z));
+      // Sample the spans between probes as well. A rolled wing can cut the deck
+      // while its tip is already above it. Include mid-crossings at high speed.
+      const crosses = q.z * p.z <= 0 && q.z !== p.z;
+      if (Math.abs(p.z) < b.width / 2 + 4 || crosses) {
+        const t = crosses ? q.z / (q.z - p.z) : 1;
+        const sx = (q.x - p.x) * (1 - t), sy = (q.y - p.y) * (1 - t);
+        const inside = (v: T.Vector3) => this.insideBody(b, v.x + sx, v.y + sy);
+        let collision = pts.some(inside);
+        if (!collision && Math.abs(sin) > .025) {
+          for (const [i,j] of [[3,5],[4,6],[5,7],[6,8],[0,3],[0,4]]) {
+            const a=pts[i], bTip=pts[j];
+            const steps=Math.ceil(Math.abs(a.y-bTip.y)/.6);
+            for(let k=1;k<steps;k++){
+              if (inside(a.clone().lerp(bTip,k/steps))) { collision=true; break; }
+            }
+            if(collision)break;
+          }
+        }
+        if (collision) { out.push({ type: "hit", bridge: b }); continue; }
+      }
       if (b.boxes.some((k) => pts.some((v) => v.x > k.min.x - 1 && v.x < k.max.x + 1 && v.y > k.min.y - 1 && v.y < k.max.y + 1 && v.z > k.min.z - 3 && v.z < k.max.z + 3))) { out.push({ type: "hit", bridge: b }); continue; }
       if (b.capsules.some((c) => { const ab = c.b.clone().sub(c.a); return pts.some((v) => { const t = Math.max(0, Math.min(1, v.clone().sub(c.a).dot(ab) / ab.lengthSq())); return c.a.clone().addScaledVector(ab, t).distanceTo(v) < c.r + 1.5; }); })) { out.push({ type: "hit", bridge: b }); continue; }
       // Under: crossed the centre plane inside an opening, below its arch.
-      if (q.z * p.z < 0) { const t = q.z / (q.z - p.z), x = q.x + (p.x - q.x) * t, y = q.y + (p.y - q.y) * t; const o = b.openings.find((o) => x > o.x0 + 2 && x < o.x1 - 2 && y > 0.3 && y < o.top(x) - 0.8); if (o) out.push({ type: "under", bridge: b, opening: o.index, clearance: o.top(x) - y - AIRFRAME.fin }); }
+      if ((q.z>0 && p.z<=0)||(q.z<0 && p.z>=0)) { const t = q.z / (q.z - p.z), x = q.x + (p.x - q.x) * t, y = q.y + (p.y - q.y) * t; const o = b.openings.find((o) => x > o.x0 + 2 && x < o.x1 - 2 && y > 0.3 && y < o.top(x) - 0.8); if(this.gateId===b.spec.id && flyovers.has(b.spec.id) && Math.abs(x)<Math.min(60,b.length*.45) && y>=b.deckTop(0)+8 && y<=b.deckTop(0)+65)
+          out.push({type:"over",bridge:b,clearance:y-b.deckTop(x)-A.belly});
+        else if (o) out.push({ type: "under", bridge: b, opening: o.index, clearance: o.top(x) - y - AIRFRAME.fin }); }
     }
     return out;
   }
@@ -327,7 +365,7 @@ export class Bridges {
     // The free band: belly clear of the water below, fin under the crown and winglets under the arch at ±15 m above,
     // each with about a metre for the height hold to wander. Middle of it, or as good as it gets if it is empty.
     const lo = AIRFRAME.belly + 1.2, hi = o ? Math.min(top - AIRFRAME.fin, o.top(x - AIRFRAME.tip) - AIRFRAME.tipHigh, o.top(x + AIRFRAME.tip) - AIRFRAME.tipHigh) - 0.8 : 30;
-    const y = Math.max(lo, Math.min((lo + hi) / 2, 30));
+    const y = flyovers.has(id)? b.deckTop(0)+34 : Math.max(lo, Math.min((lo + hi) / 2, 30));
     // Prefer the requested side and distance, but only over open water with no other bridge in the way: the river
     // bends, and some bridges (Blackfriars) have a neighbour 30 m away whose piers do not line up.
     for (const o of this.list) if (!o.group && o.centre.distanceTo(b.centre) * R < 3) this.build(o);
@@ -353,15 +391,57 @@ export class Bridges {
   eastSide(id: string) { const b = this.list.find((x) => x.spec.id === id)!, up = b.centre, east = new T.Vector3(0, 1, 0).cross(up).normalize(); return b.Z.dot(east) >= 0 ? 1 : -1; }
   /** True inside any bridge's footprint, so building layers do not extrude the same structure twice. */
   covers(lat: number, lon: number) {
-    if (!this.ready) return false; const p = new T.Vector3(...latLonToDir(lat, lon));
-    return this.list.some((b) => { const d = p.clone().multiplyScalar(R).sub(b.centre.clone().multiplyScalar(R)); return Math.abs(d.dot(b.X) * 1000) < b.length / 2 && Math.abs(d.dot(b.Z) * 1000) < b.width / 2 + 3; });
+    if(!this.ready)return false;
+    const p=new T.Vector3(...latLonToDir(lat,lon));
+    // Tangent axes are orthogonal to the bridge centre. Reject the far hemisphere.
+    for(const b of this.list){
+      if(p.dot(b.centre)>.999 && Math.abs(p.dot(b.X)*R*1000)<b.length/2 &&
+          Math.abs(p.dot(b.Z)*R*1000)<b.width/2+3)return true;
+    }
+    return false;
+  }
+  /** Constant-track guidance in metres. Check both banked wingtips and the fin. */
+  approach(id:string, body:T.Vector3, velocity:T.Vector3, bank:number) {
+    const b=this.list.find(b=>b.spec.id===id);
+    if(!b?.group || !b.openings.length)return null;
+    const p=this.local(b,body), dz=velocity.dot(b.Z);
+    if(Math.abs(dz)<1)return null;
+    const seconds=-p.z/dz;
+    if(seconds<-.2||seconds>16)return null;
+    const x=p.x+velocity.dot(b.X)*seconds, y=p.y+velocity.dot(b.Y)*seconds;
+    const o=b.openings.find(q=>q.index===b.spec.main)??b.openings[0];
+    // Tower feet and pylons can protrude inside the nominal opening.
+    // Match the one-metre collision allowance and account for oblique approaches.
+    let left=o.x0, right=o.x1;
+    const centre=(left+right)/2, slope=velocity.dot(b.X)/dz;
+    for(const {min,max} of b.boxes){
+      if(y+AIRFRAME.fin<min.y-1 || y-AIRFRAME.belly>max.y+1)continue;
+      if(max.x<centre)left=Math.max(left,max.x+1-Math.min(min.z*slope,max.z*slope));
+      if(min.x>centre)right=Math.min(right,min.x-1-Math.max(min.z*slope,max.z*slope));
+    }
+    const gap=Math.min(x-left,right-x)-AIRFRAME.tip;
+    const wing=Math.abs(Math.sin(bank))*AIRFRAME.tip;
+    const top=gap<=0?0:Math.min(o.top(x)-AIRFRAME.fin,
+      o.top(x-AIRFRAME.tip)-AIRFRAME.tipHigh-wing,o.top(x+AIRFRAME.tip)-AIRFRAME.tipHigh-wing)-y;
+    const bottom=y-Math.max(AIRFRAME.belly,wing-AIRFRAME.tipLow);
+    // +X is to the pilot's right when travelling toward -Z.
+    const offset=x-(o.x0+o.x1)*.5;
+    const rightError=-Math.sign(dz)*offset;
+    return {gap,top,bottom,seconds,offset,rightError};
   }
   /** Shows a glowing frame in the opening of the next gate, or hides it. */
   showGate(id: string | null) {
+    this.gateId=id;
     if (this.gate) { this.gate.parent?.remove(this.gate); this.gate.geometry.dispose(); this.gate = null; }
     const b = id ? this.list.find((x) => x.spec.id === id) : null; if (!b?.group) return;
     const o = b.openings.find((x) => x.index === b.spec.main) ?? b.openings[0]; if (!o) return;
-    const pts: T.Vector3[] = [], k = 32; for (let j = 0; j <= k; j++) { const x = o.x0 + 2 + ((o.x1 - o.x0 - 4) * j) / k; pts.push(new T.Vector3(x, o.top(x) - 0.8, 0)); } pts.push(new T.Vector3(o.x1 - 2, 0.4, 0), new T.Vector3(o.x0 + 2, 0.4, 0), pts[0].clone());
+    const pts: T.Vector3[] = [], k = 32;
+    if(flyovers.has(b.spec.id)){
+      const w=Math.min(60,b.length*.45),h=b.deckTop(0);
+      for(const [x,y] of [[-w,8],[w,8],[w,65],[-w,65],[-w,8]])pts.push(new T.Vector3(x,h+y,0));
+    }else{
+    for (let j = 0; j <= k; j++) { const x = o.x0 + 2 + ((o.x1 - o.x0 - 4) * j) / k; pts.push(new T.Vector3(x, o.top(x) - 0.8, 0)); } pts.push(new T.Vector3(o.x1 - 2, 0.4, 0), new T.Vector3(o.x0 + 2, 0.4, 0), pts[0].clone());
+    }
     const g = mergeGeometries(pts.slice(1).map((p, i) => rod(pts[i], p, 0.35, 5).toNonIndexed()), false); this.gate = new T.Mesh(g, this.gateMaterial); b.group.add(this.gate);
   }
   update(position: V, time: number) {
@@ -373,7 +453,10 @@ export class Bridges {
       if (near && !b.group && this.terrain.revision > 0) this.build(b);
       // A bridge built on coarse ground (the 0.5° global grid reads 75 m around the Severn) re-levels when finer tiles land.
       if (b.group && near && b.revision !== this.terrain.revision) { b.revision = this.terrain.revision; if (Math.abs(this.waterAt(b) - b.water) > 0.5) { this.unbuild(b); this.build(b); } }
-      if (!b.group) continue; b.group.visible = near; if (!near) continue;
+      if (!b.group) continue;
+      b.group.visible = near && b.centre.distanceTo(body)*R < Math.max(6,b.length*.006);
+      if (!b.group.visible) continue;
+      if(b.lamps)b.lamps.visible=this.night>.04;
       const basis = new T.Quaternion().setFromRotationMatrix(new T.Matrix4().makeBasis(b.X, b.Y, b.Z));
       b.group.quaternion.copy(spin).multiply(basis);
       b.group.position.set(...bodyToInertial(b.centre.clone().multiplyScalar(R + b.water / 1000).toArray() as V, time, EARTH.rotation)).sub(ship);

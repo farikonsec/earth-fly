@@ -260,6 +260,7 @@ export class Terrain {
     return Math.max(0, base);
   }
   /** Staged data cannot raise terrain through a nearby vehicle. Rendering and collision blend together. */
+  private nextDetailCheck = 0;
   advance(seconds: number, lat: number, lon: number, altitudeM: number) {
     if (this.previous && this.transitionReady) {
       this.blend = Math.min(1, this.blend + Math.max(0, seconds) / 3);
@@ -267,15 +268,44 @@ export class Terrain {
       if (this.blend === 1) this.previous = null;
     }
     if (!this.staged.size || this.previous) return;
+    this.nextDetailCheck -= seconds;
+    if (this.detailHeld && this.nextDetailCheck > 0) return;
+    this.nextDetailCheck = .25;
     const candidate = new TileMap(this.tiles);
     for (const [key, tile] of this.staged) candidate.set(key, tile);
     const old = this.height(lat, lon),
       next = this.sample(lat, lon, candidate);
     this.detailHeld = altitudeM - Math.max(old, next) < 1500;
-    if (this.detailHeld) return;
-    this.applyStaged(false);
+    if (this.detailHeld) {
+      // Keep the current tile and its edge neighbours stable. Distant tiles can
+      // still join the mesh while flying low. Don't evict a local tile to do so.
+      const safe = [...this.staged].filter(([, t]) => {
+        const p = mercator(lat, lon, t.z), n = 2 ** t.z;
+        const dx = Math.abs(Math.floor(p.x) - t.x);
+        return Math.min(dx, n - dx) > 1 || Math.abs(Math.floor(p.y) - t.y) > 1;
+      });
+      if (!safe.length) return;
+      this.previous = new TileMap(this.tiles);
+      for (const [key,t] of safe) { this.tiles.set(key,t); this.staged.delete(key); }
+      this.trim(lat,lon);
+      this.detailHeld = this.staged.size > 0;
+      this.blend = 0; this.transitionReady = !this.meshSync;
+      this.generation++; this.revision++;
+      return;
+    }
+    this.applyStaged(false,lat,lon);
   }
-  applyStaged(immediate = true) {
+  private trim(lat?:number,lon?:number) {
+    for (const [key,t] of this.tiles) {
+      if (this.tiles.size <= 96) break;
+      if (lat !== undefined && lon !== undefined) {
+        const p = mercator(lat,lon,t.z), dx=Math.abs(Math.floor(p.x)-t.x);
+        if(Math.min(dx,2**t.z-dx)<=1 && Math.abs(Math.floor(p.y)-t.y)<=1) continue;
+      }
+      this.tiles.delete(key);
+    }
+  }
+  applyStaged(immediate = true, lat?:number, lon?:number) {
     if (immediate && this.previous) {
       this.previous = null;
       this.blend = 1;
@@ -286,8 +316,7 @@ export class Terrain {
     this.previous = immediate ? null : new TileMap(this.tiles);
     for (const [key, tile] of this.staged) this.tiles.set(key, tile);
     this.staged.clear();
-    while (this.tiles.size > 96)
-      this.tiles.delete(this.tiles.keys().next().value!);
+    this.trim(lat,lon);
     this.blend = immediate ? 1 : 0;
     this.transitionReady = immediate || !this.meshSync;
     this.generation++;
@@ -319,10 +348,16 @@ export class Terrain {
       this.status = "Offline · global relief";
       return;
     }
-    if (this.requests >= 6) return;
+
     const key = `${z}/${x}/${y}`;
     if (this.tiles.has(key) || this.staged.has(key)) return;
     if (this.pending.has(key)) return this.pending.get(key);
+    // Never lose a preset tile because a previous flight still has six downloads in flight.
+    while (this.requests >= 6) {
+      await Promise.race(this.pending.values());
+      if (this.tiles.has(key) || this.staged.has(key)) return;
+      if (this.pending.has(key)) return this.pending.get(key);
+    }
     if ((this.failures.get(key) ?? 0) > Date.now()) return;
     const promise = (async () => {
       this.requests++;
@@ -375,6 +410,18 @@ export class Terrain {
       for (let y = b.minY; y <= b.maxY; y++) jobs.push(() => this.tile(b.z, x, y));
     for (let i = 0; i < jobs.length; i += 3)
       await Promise.all(jobs.slice(i, i + 3).map(job => job()));
+  }
+  /** Both rings of bundled Alpine elevation, enough to place its lakes and forest. */
+  async warmAlps() {
+    await this.warm(46.55, 8, 9);
+    await this.warm(46.727, 7.98, 9);
+    await this.warmReferenceDetail();
+  }
+  get alpsReady() {
+    const b = REFERENCE_DETAIL;
+    for (let x = b.minX; x <= b.maxX; x++) for (let y = b.minY; y <= b.maxY; y++) if (!this.tiles.has(`${b.z}/${x}/${y}`)) return false;
+    for (const x of [266, 267]) for (const y of [179, 180, 181]) if (!this.tiles.has(`9/${x}/${y}`)) return false;
+    return true;
   }
   async warmRegionalDetail(lat:number,lon:number){
     const m=mercator(lat,lon,12),jobs:(()=>Promise<void>)[]=[];

@@ -1,4 +1,5 @@
 import * as T from 'three';
+import {airlinerGeometry} from './props';
 import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
 import {AIRLINERS,type AirTraffic} from './air-traffic';
 export function buildAirliner(type:number){
@@ -26,6 +27,50 @@ export function buildAirliner(type:number){
 }
 export class TrafficView{
  group=new T.Group();models:T.Group[];
- constructor(private traffic:AirTraffic){this.models=traffic.flights.map(f=>{const g=buildAirliner(f.type);this.group.add(g);return g;});}
- draw(origin:T.Vector3){this.traffic.flights.forEach((f,i)=>{const m=this.models[i];m.visible=f.visible&&f.p.distanceToSquared(origin)<160*160;if(!m.visible)return;m.position.copy(f.p).sub(origin);const right=f.forward.clone().cross(f.up).normalize(),top=right.clone().cross(f.forward).normalize();m.quaternion.setFromRotationMatrix(new T.Matrix4().makeBasis(right,top,f.forward.clone().negate()));m.userData.gear.visible=f.gear;});}
+ private distant:T.InstancedMesh;
+ private transform=new T.Matrix4();
+ constructor(private traffic:AirTraffic){
+   const types=new Map<number,T.Group>();
+   this.models=traffic.flights.map(f=>{
+     if(!types.has(f.type)){
+       const model=buildAirliner(f.type);
+       model.userData.gear.name="landing gear";
+       delete model.userData.gear;
+       types.set(f.type,model);
+     }
+     const g=types.get(f.type)!.clone();
+     g.userData.gear=g.getObjectByName("landing gear");
+     this.group.add(g);
+     return g;
+   });
+   // At 10 km a narrowbody is only a few pixels long. One batched silhouette
+   // retains the heading and dimensions of each flight without drawing its windows.
+   const geometry=airlinerGeometry().translate(0,-4.1,0);
+   this.distant=new T.InstancedMesh(geometry,new T.MeshStandardMaterial({vertexColors:true}),traffic.flights.length);
+   this.distant.frustumCulled=false;
+   this.distant.instanceMatrix.setUsage(T.DynamicDrawUsage);
+   this.group.add(this.distant);
+ }
+ draw(origin:T.Vector3){
+   let count=0;
+   this.traffic.flights.forEach((f,i)=>{
+     const m=this.models[i],dist=f.p.distanceToSquared(origin);
+     m.visible=f.visible && dist<100;
+     if(!f.visible||dist>=160*160)return;
+     m.position.copy(f.p).sub(origin);
+     const right=f.forward.clone().cross(f.up).normalize(),top=right.clone().cross(f.forward).normalize();
+     this.transform.makeBasis(right,top,f.forward.clone().negate());
+     if(m.visible){
+       m.quaternion.setFromRotationMatrix(this.transform);
+       m.userData.gear.visible=f.gear;
+     }else{
+       const spec=AIRLINERS[f.type];
+       this.transform.scale(new T.Vector3(spec.span/34000,spec.width/4000,spec.length/38000));
+       this.distant.setMatrixAt(count++,this.transform.setPosition(m.position));
+     }
+   });
+   this.distant.count=count;
+   this.distant.visible=count>0;
+   if(count)this.distant.instanceMatrix.needsUpdate=true;
+ }
 }

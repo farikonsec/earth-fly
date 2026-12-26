@@ -33,6 +33,9 @@ export class TerrainBuilder {
     this.worker.onerror=(event)=>{this.error=event.message;this.busy=false;};
   }
   private sentGrade:Terrain['grade']=null;private sentDem:Terrain['dem']=null;private sentCuts:Terrain['cuts']=null;private sentCraters:Terrain['craters']=null;
+  /** Water levels changed: send them again with the next job. */
+  resendWater(){this.waterSent=false;}
+  private waterSent=false;
   invalidate(){this.epoch++;this.accepted=0;}
   build(surface:Terrain,water:Feature[],request:MeshRequest) {
     if(this.busy || this.error)return false;
@@ -47,13 +50,14 @@ export class TerrainBuilder {
     const job:TerrainJob={id:++this.sequence,epoch:this.epoch,request,
       current:entries(surface.tiles),previous:surface.previous?entries(surface.previous):null,
       blend:surface.blend,added};
-    if(!this.initialized){job.global=surface.global;job.polarNorth=surface.polarNorth;job.polarSouth=surface.polarSouth;job.water=water.filter(f=>f.kind==='water');}
+    if(!this.initialized){job.global=surface.global;job.polarNorth=surface.polarNorth;job.polarSouth=surface.polarSouth;}
+    if(!this.waterSent)job.water=water.filter(f=>f.kind==='water');
     if(surface.grade!==this.sentGrade){job.grade=surface.grade;this.sentGrade=surface.grade;}
     if(surface.dem!==this.sentDem){job.dem=surface.dem;this.sentDem=surface.dem;}
     if(surface.cuts!==this.sentCuts){job.cuts=surface.cuts;this.sentCuts=surface.cuts;}
     if(surface.craters!==this.sentCraters){job.craters=surface.craters;this.sentCraters=surface.craters;}
     this.busy=true;
-    try {this.worker.postMessage(job);this.sent=keep;this.initialized=true;return true;}
+    try {this.worker.postMessage(job);this.sent=keep;this.initialized=this.waterSent=true;return true;}
     catch(error){this.error=String(error);this.busy=false;return false;}
   }
 }

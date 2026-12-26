@@ -1,3 +1,4 @@
+import type { PilotAxes } from "./pilot";
 import {BLACKBIRD} from "./blackbird";
 import { groundFrame, contactGaps, settleOnSurface, surfaceAttitude, LANDING } from "./contact";
 import {atmosphereAt,liftCoefficient} from "./air";
@@ -125,7 +126,8 @@ export function aerodynamics(
   const flaps = config.gear ? 1 - Math.max(0, Math.min(1, (speed - 140) / 30)) : 0;
   // Ground effect: within about one span (17 m) of the ground the wingtip vortices are squeezed, so the wing lifts more and drags less.
   const h = Math.max(0.5, config.agl ?? 1e9) / 17, ground = (16 * h) ** 2 / (1 + (16 * h) ** 2);
-  const attached = Math.abs(alpha) < 0.3 ? 1 : 0;
+  // Fade flap lift through separation instead of dropping it in a single physics step.
+  const attached = 1 - T.MathUtils.smoothstep(Math.abs(alpha), .23, .41);
   const cl = (liftCoefficient(alpha) * shape.lift + flaps * 0.38 * attached) * Math.cos(beta) * (1 + 0.1 * (1 - ground));
   const cd = .5 * Math.max(0, Math.min(1, airbrake)) + 0.028 + (config.gear ? 0.024 : 0) + flaps * 0.035 + .055 * shape.induced * ground * cl * cl + 1.45 * Math.sin(alpha) ** 2 + 0.9 * Math.sin(beta) ** 2 + shape.wave;
   const cy = -1.1 * Math.sin(beta) * Math.cos(beta);
@@ -440,6 +442,38 @@ function telemetry(
   };
 }
 
+/** Normal flight commands bank and climb angle. Only body rates are commanded.
+ * The integrated wing forces still turn the aircraft and determine its flight path.
+ * Fade back to rate control outside ordinary flight, including the top of a loop. */
+export function smoothFlight(
+  t: Pick<FlightTelemetry, "airspeed" | "verticalSpeed" | "groundSpeed" | "dynamicPressure" | "mach" | "alpha" | "beta" | "agl">,
+  axes: PilotAxes, bank: number, thrust: number,
+) {
+  const { clamp, smoothstep } = T.MathUtils;
+  const v = Math.max(1, t.airspeed);
+  const gamma = Math.atan2(t.verticalSpeed, t.groundSpeed);
+  const weight = smoothstep(t.dynamicPressure, 1200, 3700)
+    * (1 - smoothstep(v, 370, 530))
+    * (1 - smoothstep(Math.abs(gamma), .65, 1.1))
+    * (1 - smoothstep(Math.abs(bank), 1.2, 1.55));
+  if (!weight) return;
+  const curve = (x: number) => x * (.5 + .5 * x * x);
+  const liftSlope = 4.6 * machEffects(t.mach).lift * t.dynamicPressure * VEHICLE.wingArea / VEHICLE.mass;
+  const slope = liftSlope + thrust; // sin(alpha) component of nose thrust
+  // Reserve lift for levelling. Reduce bank near the stall and close to the surface.
+  const bankLimit = Math.min(.90, .22 + .68 * smoothstep(t.agl, 5, 50),
+    Math.acos(clamp(G0 / (.205 * slope), .1, 1)));
+  const roll = clamp(3.1 * (bankLimit * curve(axes.roll) - bank), -1.02, 1.02);
+  const cos = Math.max(.45, Math.cos(bank)), g = G0 * Math.cos(gamma);
+  const target = .48 * curve(axes.pitch);
+  const pathRate = clamp(.78 * (target - gamma), -1.65 * G0 / v, 2.55 * G0 / v);
+  // Lift must also replace its lost vertical component when banked.
+  const alpha = clamp((g + v * pathRate) / (cos * slope), -.16, .225);
+  const pitch = clamp((alpha - t.alpha) * 5 + (alpha * slope - g * cos) / v, -.5, .5);
+  const yaw = g * Math.sin(bank) / v + .19 * curve(axes.yaw) - 3.2 * Math.sin(t.beta);
+  return { weight, rates: new T.Vector3(pitch, clamp(yaw, -.38, .38), roll) };
+}
+
 /**
  * Fly-by-wire attitude: stick commands body rates, the controller chases them with a short time constant.
  * In air, pitch trims toward a gliding angle of attack and yaw weathervanes out sideslip, so banking turns the ship.
@@ -460,36 +494,38 @@ export class FlightControl {
     rotation: T.Quaternion,
     stick: T.Vector3,
     seconds: number,
-    flow?: { alpha: number; beta: number; qbar: number; loadFactor?: number; speed?: number },
+    flow?: { alpha: number; beta: number; qbar: number; loadFactor?: number; speed?: number; guidance?: ReturnType<typeof smoothFlight> },
   ) {
     if (stick.lengthSq() > 1e-4) this.target = null;
     let remaining = Math.max(0, Math.min(seconds, 0.25));
     const air = flow ? Math.min(1, flow.qbar / 250) : 0;
+    const pitchLimit = flow && flow.qbar > 500 ? 6 * G0 / Math.max(60, flow.speed ?? 160) : Infinity;
+    const command = new T.Vector3(
+      stick.x * Math.min(this.maxRate.x, pitchLimit),
+      stick.y * this.maxRate.y,
+      stick.z * this.maxRate.z,
+    );
+    if (flow && air > 0) {
+      const trim = Math.min(.23, G0 * VEHICLE.mass * (flow.loadFactor ?? 1) / Math.max(100,flow.qbar) / VEHICLE.wingArea / 4.6);
+      if (Math.abs(stick.x) < 0.05) command.x -= Math.sin(flow.alpha - trim) * 1.1 * air;
+      command.y -= Math.sin(flow.beta) * 1.6 * air;
+    }
+    const guidance = flow?.guidance;
+    if (guidance) command.lerp(guidance.rates, guidance.weight);
+    const accel = new T.Vector3();
     while (remaining > 1e-9) {
       const dt = Math.min(remaining, 1 / 240);
-      const command = new T.Vector3(
-        stick.x * this.maxRate.x * (flow && flow.qbar>500 ? Math.min(1, 6*G0/Math.max(60,flow.speed??160)/this.maxRate.x) : 1),
-        stick.y * this.maxRate.y,
-        stick.z * this.maxRate.z,
-      );
-      if (flow && air > 0) {
-        const trim = Math.min(.23, 9.80665*VEHICLE.mass * (flow.loadFactor ?? 1) / Math.max(100,flow.qbar) / VEHICLE.wingArea / 4.6);
-        if (Math.abs(stick.x) < 0.05)
-          command.x += -Math.sin(flow.alpha - trim) * 1.1 * air;
-        command.y -= Math.sin(flow.beta) * 1.6 * air;
-      }
-      let accel: T.Vector3;
       if (this.target) {
         const error = rotation.clone().invert().multiply(this.target);
         if (error.w < 0) error.set(-error.x, -error.y, -error.z, -error.w);
         const want = new T.Vector3(error.x, error.y, error.z)
           .multiplyScalar(4.2)
           .clampLength(0, 0.8);
-        accel = want.sub(this.angularVelocity).multiplyScalar(5);
+        accel.subVectors(want, this.angularVelocity).multiplyScalar(5);
       } else if (this.assisted || air > 0.2) {
-        accel = command.sub(this.angularVelocity).multiplyScalar(7.2);
+        accel.subVectors(command, this.angularVelocity).multiplyScalar(7.2 + (guidance?.weight ?? 0) * 4);
       } else {
-        accel = new T.Vector3(stick.x, stick.y, stick.z).multiplyScalar(1.6);
+        accel.copy(stick).multiplyScalar(1.6);
       }
       this.angularVelocity.addScaledVector(accel.clampLength(0, 4.5), dt);
       const speed = this.angularVelocity.length();

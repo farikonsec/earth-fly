@@ -20,6 +20,8 @@ export class FlightMap {
  private label=document.createElement('div');private trackButton:HTMLButtonElement;
  route:{lat:number;lon:number}[]=[];
  satellite:SatelliteImagery|null=null;wideImagery:SatelliteImagery|null=null;
+ manualZoom=false;
+ gates:{lat:number;lon:number}[]=[];
  span=3;following=true;center={lat:0,lon:0};trail:{lat:number;lon:number;t:number}[]=[];
  private mapPixels:ImageData|null=null;private polarCanvas=document.createElement("canvas");
  private last=-Infinity; private lastTime=-1; private dragging:{x:number;y:number;lat:number;lon:number}|null=null;
@@ -29,7 +31,7 @@ export class FlightMap {
   const controls=document.createElement('div');controls.className='map-controls';
   const button=(text:string,title:string,action:()=>void)=>{const b=document.createElement('button');b.textContent=text;b.title=title;b.setAttribute('aria-label',title);b.onclick=action;controls.append(b);return b;};
   button('−','Zoom out',()=>this.zoom(2));button('+','Zoom in',()=>this.zoom(.5));
-  this.trackButton=button('Follow','Follow aircraft',()=>{this.following=true;});
+  this.trackButton=button('Follow','Follow aircraft',()=>{this.following=true;this.manualZoom=false;});
   button('↗','Expand or shrink map',()=>this.element.classList.toggle('expanded'));
   this.label.className='flight-map-label';this.element.append(this.canvas,controls,this.label);document.body.append(this.element);
   this.canvas.onwheel=e=>{e.preventDefault();this.zoom(Math.exp(Math.sign(e.deltaY)*.35));};
@@ -38,10 +40,10 @@ export class FlightMap {
   this.canvas.onpointerup=()=>this.dragging=null;this.canvas.onpointercancel=()=>this.dragging=null;
   this.canvas.ondblclick=e=>{const r=this.canvas.getBoundingClientRect(),p=mapProjection(this.center,this.span,r.width,r.height).invert(e.clientX-r.left,e.clientY-r.top);this.plan(p.lat,p.lon);};
   this.canvas.onkeyup=e=>{if(['+','=','-','f','F'].includes(e.key))e.stopPropagation();};
-  this.canvas.onkeydown=e=>{if(['+','=','-','f','F'].includes(e.key)){e.preventDefault();e.stopPropagation();if(e.key.toLowerCase()==='f')this.following=true;else this.zoom(e.key==='-'?2:.5);}};
+  this.canvas.onkeydown=e=>{if(['+','=','-','f','F'].includes(e.key)){e.preventDefault();e.stopPropagation();if(e.key.toLowerCase()==='f'){this.following=true;this.manualZoom=false;}else this.zoom(e.key==='-'?2:.5);}};
  }
- zoom(factor:number){this.span=T.MathUtils.clamp(this.span*factor,.015,360);}
- reset(){this.route=[];this.trail=[];this.lastTime=-1;this.following=true;}
+ zoom(factor:number){this.manualZoom=true;this.span=T.MathUtils.clamp(this.span*factor,.015,360);}
+ reset(){this.manualZoom=false;this.gates=[];this.route=[];this.trail=[];this.lastTime=-1;this.following=true;}
  update(lat:number,lon:number,heading:number,time:number,features:Feature[],imagery:Imagery){
   if(time<this.lastTime)this.reset();this.lastTime=time;
   if(!this.trail.length||time-this.trail[this.trail.length-1].t>1){this.trail.push({lat,lon,t:time});if(this.trail.length>1800)this.trail.shift();}
@@ -67,6 +69,16 @@ export class FlightMap {
   // Only water whose bounding box meets the visible window is traced; the full London and Caspian sets are thousands of rings.
   const half=this.span/2,view=projection.polar?null:{w:this.center.lon-half,e:this.center.lon+half,s:this.center.lat-sy/2,n:this.center.lat+sy/2};
   for(const f of features){if(f.kind!=='water')continue;if(view){const b=bounds(f);if(b[2]<view.w||b[0]>view.e||b[3]<view.s||b[1]>view.n)continue;}c.beginPath();for(const ring of [f.ring,...f.holes??[]]){ring.forEach(([b,a],i)=>{const p=project(a,b);i?c.lineTo(...p as [number,number]):c.moveTo(...p as [number,number]);});c.closePath();}c.fillStyle='rgba(13,83,113,.65)';c.fill('evenodd');c.strokeStyle='#64b3c7';c.lineWidth=1;c.stroke();}
+  if(this.gates.length){
+    c.save();c.lineWidth=2;c.strokeStyle="#ffd576";c.setLineDash([5,4]);c.beginPath();c.moveTo(...project(lat,lon));
+    for(const point of this.gates)c.lineTo(...project(point.lat,point.lon));
+    c.stroke();c.setLineDash([]);
+    for(const [i,point] of this.gates.entries()){
+      const [gx,gy]=project(point.lat,point.lon);
+      c.beginPath();c.arc(gx,gy,i?4:6,0,Math.PI*2);c.fillStyle=i?"white":"#ffd576";c.fill();c.strokeStyle="#08202d";c.stroke();
+    }
+    c.restore();
+  }
   if(this.route.length){c.strokeStyle='#ffd48a';c.lineWidth=1;c.beginPath();let prior:number[]|null=null;for(const p of this.route){const q=project(p.lat,p.lon);if(!prior||Math.abs(q[0]-prior[0])>w/2)c.moveTo(q[0],q[1]);else c.lineTo(q[0],q[1]);prior=q;}c.stroke();const home=project(this.route[0].lat,this.route[0].lon);c.fillStyle='#ffd48a';c.fillRect(home[0]-3,home[1]-3,6,6);}
   c.strokeStyle='#b8ffdc';c.lineWidth=1.8;c.beginPath();let previous:number[]|null=null;for(const p of this.trail){const q=project(p.lat,p.lon);if(!previous||Math.abs(q[0]-previous[0])>w/2)c.moveTo(q[0],q[1]);else c.lineTo(q[0],q[1]);previous=q;}c.stroke();
   const p=project(lat,lon);c.save();c.translate(p[0],p[1]);c.rotate((heading+projection.headingOffset)*Math.PI/180);c.beginPath();c.moveTo(0,-9);c.lineTo(6,7);c.lineTo(0,4);c.lineTo(-6,7);c.closePath();c.fillStyle='#c6ffe0';c.fill();c.strokeStyle='#061e25';c.lineWidth=2;c.stroke();c.restore();

@@ -1,3 +1,4 @@
+import { drapeFragment, drapeVertex } from "./depth";
 import * as T from "three";
 import { sliceMs } from "./frame-budget";
 import { latLonToDir, bodyToInertial, inertialToBody, dirToLatLon } from "./geo";
@@ -17,7 +18,7 @@ const BUILD_BUDGET_MS = 5;
 const WALLS: [number, number, number][] = [[196, 186, 166], [171, 146, 104], [150, 86, 66], [58, 78, 96], [150, 150, 146], [214, 206, 188]];
 interface Footprint { ring: Float32Array; n: number; top: number; base: number; minLon: number; maxLon: number; minLat: number; maxLat: number }
 interface Place { lat: number; lon: number; name: string; rank: number }
-interface Tile { key: string; x: number; y: number; state: "loading" | "decoded" | "built" | "failed"; layers?: Record<string, MvtLayer>; group?: T.Group; footprints: Footprint[]; revision: number; buildings: number; trees?: T.InstancedMesh; places: Place[]; centre?: T.Vector3 }
+interface Tile { paintData?:ArrayBuffer; key: string; x: number; y: number; state: "loading" | "decoded" | "built" | "failed"; layers?: Record<string, MvtLayer>; group?: T.Group; footprints: Footprint[]; revision: number; buildings: number; trees?: T.InstancedMesh; places: Place[]; centre?: T.Vector3 }
 /** Road classes drawn, with carriageway width in metres and the shader's paint scheme (3 motorway, 4 A road, 5 minor, 6 rail). */
 const ROADS: Record<string, [number, number]> = { motorway: [27, 3], trunk: [16, 4], primary: [13, 4], secondary: [10.5, 5], tertiary: [8.5, 5], minor: [6.5, 5], service: [4.2, 5], busway: [7, 5], rail: [5.5, 6] };
 const PLACE_RANK: Record<string, number> = { city: 5, town: 4, suburb: 3, village: 3, quarter: 2, neighbourhood: 1, hamlet: 1 };
@@ -34,7 +35,7 @@ export class WorldDetail {
   enabled = true; status = "idle"; error = "";
   private template = ""; private requested = false; private tiles = new Map<string, Tile>(); private inflight = 0;
   private anchor = new T.Vector3(); private anchored = false; private ground: T.MeshStandardMaterial; private water: T.MeshStandardMaterial;
-  private treeGeometry = shared(treeGeometry()); private treeGeometryFar = shared(treeGeometry(0)); private airliner = shared(airlinerGeometry().scale(0.001, 0.001, 0.001)); private fin = shared(finGeometry().scale(0.001, 0.001, 0.001));
+  private treeGeometry = shared(treeGeometry()); private treeGeometryFar = shared(treeGeometry(0)); private canopy = shared(canopyGeometry()); private airliner = shared(airlinerGeometry().scale(0.001, 0.001, 0.001)); private fin = shared(finGeometry().scale(0.001, 0.001, 0.001));
   private airlinerMaterial = new T.MeshStandardMaterial({ vertexColors: true, roughness: 0.45, metalness: 0.15 }); private finMaterial = new T.MeshStandardMaterial({ roughness: 0.5, metalness: 0.1 }); private treeMaterial = new T.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0 });
   labels = document.createElement("canvas"); private label = this.labels.getContext("2d")!;
   /** Shared with main, which feeds it the drawn terrain mesh. */
@@ -45,7 +46,7 @@ export class WorldDetail {
   /** Bumped whenever the set of decoded tiles changes; the ground overlay repaints on it. */
   revision = 0;
   /** Decoded tiles for the ground overlay painter. */
-  overlayTiles() { const out: { x: number; y: number; layers: Record<string, MvtLayer> }[] = []; for (const t of this.tiles.values()) if (t.layers) out.push({ x: t.x, y: t.y, layers: t.layers }); return out; }
+  overlayTiles() { const out: { paintData?:ArrayBuffer; x: number; y: number; layers: Record<string, MvtLayer> }[] = []; for (const t of this.tiles.values()) if (t.layers) out.push({ paintData:t.paintData, x: t.x, y: t.y, layers: t.layers }); return out; }
   constructor(private terrain: Terrain, private city: City) {
     this.correction = new GroundCorrection(terrain);
     this.group.name = "Streamed buildings and airfields";
@@ -53,12 +54,9 @@ export class WorldDetail {
     this.ground = new T.MeshStandardMaterial({ roughness: 0.93, metalness: 0 });
     this.ground.onBeforeCompile = (shader) => {
       Object.assign(shader.uniforms, { cityNight: city.night, cityHaze: city.hazeColor, cityHazeK: city.hazeK });
-      shader.vertexShader = "attribute vec4 mark;varying vec4 vMark;\n" + shader.vertexShader.replace("#include <begin_vertex>", "#include <begin_vertex>\nvMark=mark;");
+      shader.vertexShader = "attribute vec4 mark;varying vec4 vMark;\n" + shader.vertexShader.replace("#include <begin_vertex>", "#include <begin_vertex>\nvMark=mark;").replace("#include <logdepthbuf_vertex>", drapeVertex(.004));
       shader.fragmentShader = "uniform float cityNight;uniform vec3 cityHaze;uniform float cityHazeK;varying vec4 vMark;float fieldLight;\n" + shader.fragmentShader
-        .replace("#include <logdepthbuf_fragment>", `#include <logdepthbuf_fragment>
-  // Draped layers win the depth test by a fixed share of distance instead of floating above the ground,
-  // so they stay pinned to the terrain from every camera angle.
-  gl_FragDepth -= log2(1.004) * logDepthBufFC * 0.5;`)
+        .replace("#include <logdepthbuf_fragment>", drapeFragment(.004))
         .replace("#include <color_fragment>", /* glsl */ `#include <color_fragment>
 {
   // mark: x across (-1..1), y metres along, z total length, w kind (0 apron, 1 runway, 2 taxiway)
@@ -114,12 +112,11 @@ export class WorldDetail {
     this.water = new T.MeshStandardMaterial({ color: 0x1a3a3c, roughness: 0.35, metalness: 0 });
     this.water.onBeforeCompile = (shader) => {
       Object.assign(shader.uniforms, { cityNight: city.night, cityHaze: city.hazeColor, cityHazeK: city.hazeK, citySky: city.sky });
-      shader.fragmentShader = "uniform float cityNight;uniform vec3 cityHaze;uniform float cityHazeK;uniform vec3 citySky;\n" + shader.fragmentShader.replace("#include <logdepthbuf_fragment>", `#include <logdepthbuf_fragment>
-  // Draped layers win the depth test by a fixed share of distance instead of floating above the ground,
-  // so they stay pinned to the terrain from every camera angle.
-  gl_FragDepth -= log2(1.003) * logDepthBufFC * 0.5;`).replace("#include <opaque_fragment>",
+      shader.vertexShader = shader.vertexShader.replace("#include <logdepthbuf_vertex>", drapeVertex(.003));
+      shader.fragmentShader = "uniform float cityNight;uniform vec3 cityHaze;uniform float cityHazeK;uniform vec3 citySky;\n" + shader.fragmentShader.replace("#include <logdepthbuf_fragment>", drapeFragment(.003)).replace("#include <opaque_fragment>",
         "float nv=abs(dot(normalize(normal),normalize(vViewPosition))),fres=.04+.96*pow(1.-nv,5.);outgoingLight=mix(outgoingLight,citySky*1.5*(1.-.9*cityNight),fres*.85);outgoingLight=mix(cityHaze,outgoingLight,exp(-length(vViewPosition)*cityHazeK));\n#include <opaque_fragment>");
     };
+    this.ground.userData.draped = this.water.userData.draped = true;
     this.labels.id = "place-labels"; document.body.append(this.labels);
     this.buildingMaterial = new T.MeshStandardMaterial({ roughness: 0.82, metalness: 0 }); this.buildingMaterial.onBeforeCompile = city.material.onBeforeCompile;
     for (const m of [this.ground, this.water, this.buildingMaterial, this.treeMaterial, this.airlinerMaterial, this.finMaterial]) seatOnGround(m, this.correction);
@@ -135,7 +132,8 @@ export class WorldDetail {
     try {
       const r = await fetch(this.template.replace("{z}", String(ZOOM)).replace("{x}", String(tile.x)).replace("{y}", String(tile.y)), { signal: AbortSignal.timeout(12000) });
       if (!r.ok) throw Error(String(r.status));
-      tile.layers = readTile(await r.arrayBuffer(), ["building", "aeroway", "transportation", "water", "waterway", "landcover", "park", "place", "poi"]); tile.state = "decoded"; this.revision++;
+      tile.paintData=await r.arrayBuffer();
+      tile.layers = readTile(tile.paintData, ["building", "aeroway", "transportation", "water", "waterway", "landcover", "park", "place", "poi"]); tile.state = "decoded"; this.revision++;
     } catch { tile.state = "failed"; }
     this.inflight--;
   }
@@ -152,7 +150,7 @@ export class WorldDetail {
     const group = new T.Group(), layers = tile.layers!, extent = layers.building?.extent ?? layers.aeroway?.extent ?? 4096;
     const lon = (x: number) => lonOf(tile.x + x / extent), lat = (y: number) => latOf(tile.y + y / extent), midLat = lat(extent / 2), scaleX = 111195 * Math.cos((midLat * Math.PI) / 180), scaleY = 111195;
     const position: number[] = [], normal: number[] = [], tint: number[] = [], wall: number[] = [], index: number[] = [];
-    const cityBounds = this.city.ready ? this.city.bounds : null; let count = 0;
+    const cityBounds = this.city.mapped ? this.city.bounds : null; let count = 0;
     const put = (dir: T.Vector3, h: number, n: T.Vector3, colour: [number, number, number], seed: number, u: number, v: number, g: number) => {
       const r = EARTH.radius + h / 1000; position.push(dir.x * r - this.anchor.x, dir.y * r - this.anchor.y, dir.z * r - this.anchor.z); normal.push(n.x, n.y, n.z); tint.push(colour[0], colour[1], colour[2], seed); wall.push(u, v, g); return position.length / 3 - 1;
     };
@@ -345,8 +343,15 @@ export class WorldDetail {
       else { this.budget.until = performance.now() + sliceMs(BUILD_BUDGET_MS); if (this.job.steps.next().done) this.job = null; }
     }
     for (const [key, t] of this.tiles) if (Math.abs(t.x - cx) > KEEP || Math.abs(t.y - cy) > KEEP) { if (t.state === "loading") continue; this.dispose(t); this.tiles.delete(key); this.revision++; }
-    // Full trees on the tiles around the aircraft, the light model further out (a tile is about 1.5 km across).
-    for (const t of this.tiles.values()) if (t.trees && t.centre) { const d = t.centre.distanceTo(here); t.trees.visible = altitude < 2500 && d < 3.2; t.trees.geometry = d < 1.6 && altitude < 900 ? this.treeGeometry : this.treeGeometryFar; }
+    // Keep cached tiles for the return flight. Geometry behind the haze needn't draw.
+    for (const t of this.tiles.values()) if(t.centre && t.group){
+      const d=t.centre.distanceTo(here);
+      t.group.visible=d<4.2;
+      if(!t.trees)continue;
+      t.trees.visible=altitude<2500 && d<3.2;
+      t.trees.geometry=d<1.08 && altitude<320 && !LITE ? this.treeGeometry :
+        d<1.58 && altitude<780 ? this.treeGeometryFar : this.canopy;
+    }
     if (!this.group.visible) { this.clearLabels(); return; }
     this.group.rotation.y = (time / EARTH.rotation) * Math.PI * 2;
     this.group.position.set(...bodyToInertial(this.anchor.toArray() as V, time, EARTH.rotation)).sub(new T.Vector3(...position));
@@ -377,7 +382,10 @@ export class WorldDetail {
     items.sort((a, b) => b.p.rank - a.p.rank || a.d - b.d);
     c.textAlign = "center"; c.textBaseline = "bottom";
     for (const it of items) {
+      if(drawn.length >= (w<900?2:4))break;
       const size = 9 + it.p.rank * 2.2, text = it.p.rank >= 4 ? it.p.name.toUpperCase() : it.p.name, width = c.measureText(text).width * (size / 10);
+      if(it.x<width/2+10 || it.x>w-width/2-10 || it.y<h*.20 || it.y>h*.72)continue;
+      if(Math.abs(it.x-w*.5)<w*.18+width/2 && Math.abs(it.y-h*.52)<h*.23)continue;
       if (drawn.some(([x, y, r]) => Math.abs(x - it.x) < (r + width) / 2 + 8 && Math.abs(y - it.y) < size + 6)) continue; drawn.push([it.x, it.y, width]);
       const fade = Math.min(1, (2.5 + it.p.rank * 2.5 - it.d) / 1.5);
       c.globalAlpha = fade * 0.95; c.font = `${it.p.rank >= 4 ? 600 : 500} ${size}px system-ui,sans-serif`; c.lineWidth = 3; c.strokeStyle = "#04121acc"; c.fillStyle = it.p.rank >= 4 ? "#ffffff" : "#d8efe9";
@@ -390,6 +398,18 @@ export class WorldDetail {
 /** One broadleaf crown on a trunk (unit height, base at the origin) plus a conifer variant chosen by scale only. */
 /** Marks geometry shared between tiles so tile disposal leaves it alone. */
 function shared<G extends T.BufferGeometry>(g: G) { g.userData.shared = true; return g; }
+/** Eight triangles per distant crown, with darker lower faces. */
+function canopyGeometry(){
+  const g=new T.OctahedronGeometry(.4).scale(1,1.12,1).translate(0,.58,0);
+  const p=g.getAttribute("position"), colors=[];
+  for(let i=0;i<p.count;i++){
+    const shade=.35+.7*p.getY(i);
+    colors.push(shade,shade,shade);
+  }
+  g.setAttribute("color",new T.Float32BufferAttribute(colors,3));
+  return g;
+}
+
 /** `detail` 1 for trees near the aircraft (250 triangles); 0 for distant ones (66), which cover a few pixels. */
 function treeGeometry(detail = 1) {
   // Three overlapping lumps make a broken, natural crown; vertex colour darkens the underside and the inner lumps.

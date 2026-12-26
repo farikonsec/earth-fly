@@ -1,3 +1,4 @@
+import { sceneDepthGLSL } from "./depth";
 import * as T from "three";
 
 /**
@@ -80,10 +81,10 @@ export function cloudNoise(size = 64): T.Data3DTexture {
 export const cloudFragment = /* glsl */ `
 precision highp float;precision highp sampler3D;
 varying vec2 vUv;
-uniform sampler2D tDepth;uniform sampler3D noiseMap;uniform sampler2D weatherMap;uniform sampler2D elevationMap;
+uniform highp sampler2D tDepth;uniform sampler3D noiseMap;uniform sampler2D weatherMap;uniform sampler2D elevationMap;
 uniform mat4 inverseProjection;uniform mat4 cameraWorld;
-uniform vec3 eye;uniform vec3 eyeNoise;uniform vec3 sunDirection;uniform vec3 sunLight;uniform vec3 skyLight;uniform vec3 hazeColor;
-uniform float spin;uniform float depthScale;uniform float hazeK;uniform float fade;uniform float shellTop;uniform float time;
+${sceneDepthGLSL}uniform vec3 eye;uniform vec3 eyeNoise;uniform vec3 sunDirection;uniform vec3 sunLight;uniform vec3 skyLight;uniform vec3 hazeColor;
+uniform float coverage; uniform float spin;uniform float depthScale;uniform float hazeK;uniform float fade;uniform float shellTop;uniform float time;
 const float R=6371.;const float BASE=1.05;
 vec2 sphere(vec3 o,vec3 d,float r){float b=dot(o,d),q=b*b-dot(o,o)+r*r;if(q<0.)return vec2(1e8,-1e8);float s=sqrt(q);return vec2(-b-s,-b+s);}
 vec3 toBody(vec3 v){float c=cos(spin),s=sin(spin);return vec3(c*v.x-s*v.z,v.y,s*v.x+c*v.z);}
@@ -98,6 +99,7 @@ float density(vec3 p,vec3 q,bool fine,out float hf){
   // Polar ice in the static map is not cloud; always leave gaps a pilot can fly through.
   cov*=1.-.7*smoothstep(.8,.94,abs(d.y));
   cov=min(.8,clamp(cov*1.7+(big-.5)*.95+.14,0.,1.));
+  cov=mix(cov,.84+.15*big,coverage);
   float base=BASE+ground*1.02+big*.35,thick=mix(.7,3.4,smoothstep(.15,.9,cov));
   hf=(r-R-base)/thick;
   if(hf<=0.||hf>=1.||cov<.02)return 0.;
@@ -113,7 +115,7 @@ float hg(float mu,float g){float k=1.+g*g-2.*g*mu;return (1.-g*g)/(12.566*k*sqrt
 void main(){
   vec4 v=inverseProjection*vec4(vUv*2.-1.,1.,1.);
   vec3 rayView=normalize(v.xyz),ray=normalize(mat3(cameraWorld)*rayView);
-  float depth=texture2D(tDepth,vUv).r,limit=260.;
+  float depth=sceneDepth(tDepth,vUv),limit=260.;
   if(depth<.99999)limit=min(limit,(exp2(depth*depthScale)-1.)/max(.05,-rayView.z));
   else{vec2 ground=sphere(eye,ray,R-.03);if(ground.x>0.)limit=min(limit,ground.x);}
   vec2 outer=sphere(eye,ray,R+shellTop),inner=sphere(eye,ray,R+BASE);

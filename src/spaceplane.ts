@@ -366,5 +366,13 @@ export function createSpaceplane() {
       sheath.scale.set(15, 28, 15); sheath.position.copy(travel.multiplyScalar(-1.5));
     }
   };
+  ship.userData.paint=(name:string)=>{
+    const colours=name==='ocean'?[0x3672a2,0x6affeb]:name==='ember'?[0xe37538,0x292e36]:[0xffffff,0xc4492f];
+    ship.traverse(o=>{
+      if(o instanceof T.Mesh)for(const m of Array.isArray(o.material)?o.material:[o.material])
+        if(m.map===ceramic)m.color.setHex(colours[0]);
+    });
+    orange.color.setHex(colours[1]);
+  };
   return ship;
 }

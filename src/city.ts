@@ -11,7 +11,7 @@ interface Building {
   lat: number; lon: number; ground: number; chunk: number; start: number; count: number;
   minLon: number; maxLon: number; minLat: number; maxLat: number;
  squash?: number }
-interface Chunk { position: Float32Array; normal: Int8Array; tint: Uint8Array; wall: Float32Array; index: Uint32Array; v: number; i: number; mesh: T.Mesh | null; members: Building[] }
+interface Chunk { position: Float32Array; normal: Int8Array; tint: Uint8Array; wall: Float32Array; index: Uint32Array; v: number; i: number; mid:number; far:number; mesh: T.Mesh | null; members: Building[] }
 
 const CENTRE = { lat: 51.505, lon: -0.08 }, COLUMNS = 16, ROWS = 6, SKIRT = 12, DOME_STEPS = 4, GRADE_X = 72, GRADE_Y = 28, MARGIN = 0.006;
 // 0 Portland stone, 1 London stock brick, 2 red brick, 3 glass, 4 concrete, 5 pale civic stone
@@ -29,8 +29,9 @@ export class City {
   ready = false; loading = false; error = ""; count = 0; near = false;
   night = { value: 0 }; hazeColor = { value: new T.Color(0.6, 0.7, 0.8) }; hazeK = { value: 0.01 }; sky = { value: new T.Color(0.4, 0.55, 0.75) };
   bounds = { west: 0, south: 0, east: 0, north: 0 };
+  get mapped(){return !this.error && this.bounds.east>this.bounds.west;}
   private anchor = new T.Vector3(...latLonToDir(CENTRE.lat, CENTRE.lon)).multiplyScalar(EARTH.radius);
-  private buildings: Building[] = []; private chunks: Chunk[] = []; private cursor = 0; private built = false;
+  private buildings: Building[] = []; private chunks: Chunk[] = []; private cursor = 0; private built = false; readonly omitFromMirror: T.Object3D[] = [];
   private cells = new Map<number, Building[]>(); private revision = -1; private refreshAt = 0; private refreshCursor = -1;
   material: T.MeshStandardMaterial; private eye: T.Group | null = null;
   private grade = new Float32Array((GRADE_X + 1) * (GRADE_Y + 1));
@@ -62,6 +63,19 @@ export class City {
   vec3 wallColour=vTint.rgb*(.9+.2*fract(vTint.a*7.3))*mix(.7,1.,smoothstep(0.,16.,vWall.y));
   vec3 pane=mix(vec3(.035,.05,.065),citySky*.22,.5+.5*glass);
   vec3 roofColour=mix(vec3(.3,.31,.33),vTint.rgb*.45,.35)*(.8+.4*fract(vTint.a*3.7));
+  // Local metre coordinates keep the trim attached to the wall as the camera moves.
+  float closeUp=1.-smoothstep(.015,.09,fw);
+  float sash=1.-smoothstep(.012,.024+fw,abs(f.x-.5));
+  win*=1.-closeUp*sash*.76;
+  pane*=1.+closeUp*((h-.5)*.46-.21*smoothstep(.65,.85,f.y));
+  float sill=1.-smoothstep(.016,.028+fw,abs(f.y-lo.y+.03));
+  wallColour*=1.+closeUp*(.27*sill-.22*(1.-smoothstep(.0,.075,f.y)));
+  float brick=(1.-glass)*step(.45,fract(vTint.a*31.2));
+  wallColour*=mix(vec3(1.),vec3(1.13,.78,.65),brick);
+  vec2 course=vWall.xy/vec2(.245,.088);
+  course.x+=.5*mod(floor(course.y),2.);
+  vec2 mortar=smoothstep(vec2(.015),vec2(.08),fract(course));
+  wallColour+=vec3(.065)*brick*(1.-mortar.x*mortar.y)*(1.-smoothstep(.002,.011,fw));
   diffuseColor.rgb=mix(mix(wallColour,pane,win),roofColour,roof);
   cityWindow=win;
   // Offices empty out and homes light up: roughly a third of windows are lit, more in glass towers.
@@ -84,7 +98,7 @@ export class City {
   exclude: ((lat: number, lon: number) => boolean) | null = null;
   get progress() { return { ready: this.ready, built: this.built, done: this.cursor, total: this.buildings.length, error: this.error, visible: this.group.visible }; }
   /** Loads the bundled footprints once. Safe to call every frame. */
-  async load() {
+  async load(start = CENTRE) {
     if (this.ready || this.loading || this.error) return;
     this.loading = true;
     try {
@@ -94,8 +108,13 @@ export class City {
       if (view.getUint32(0, true) !== 0x4c444e31) throw Error("Unsupported London data");
       const total = view.getUint32(4, true), west = view.getFloat32(8, true), south = view.getFloat32(12, true), east = view.getFloat32(16, true), north = view.getFloat32(20, true);
       this.bounds = { west, south, east, north };
-      let o = 32;
+      let o = 32, slice=performance.now();
+      const yieldToFlight=async()=>{
+        await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+        slice=performance.now();
+      };
       for (let k = 0; k < total; k++) {
+        if(k%512===0 && performance.now()-slice>4)await yieldToFlight();
         const n = view.getUint16(o, true), height = view.getUint16(o + 2, true) / 10, base = view.getUint16(o + 4, true) / 10, roofHeight = view.getUint16(o + 6, true) / 10,
           roof = view.getUint8(o + 8), kind = view.getUint8(o + 9), direction = (view.getUint8(o + 10) / 255) * Math.PI * 2, seed = view.getUint8(o + 11);
         o += 12;
@@ -110,19 +129,33 @@ export class City {
         if (this.exclude?.(lat, lon)) continue;
         this.buildings.push({ ring, n, height, base, roof: roof === 3 ? 1 : roof, roofHeight: roof === 3 ? Math.min(roofHeight, 3.5) : roofHeight, kind, seed, direction, lat, lon, ground: 0, chunk: cy * COLUMNS + cx, start: 0, count: 0, minLon, maxLon, minLat, maxLat });
       }
-      for (let c = 0; c < COLUMNS * ROWS; c++) this.chunks.push({ position: new Float32Array(0), normal: new Int8Array(0), tint: new Uint8Array(0), wall: new Float32Array(0), index: new Uint32Array(0), v: 0, i: 0, mesh: null, members: [] });
+      for (let c = 0; c < COLUMNS * ROWS; c++) this.chunks.push({ position: new Float32Array(0), normal: new Int8Array(0), tint: new Uint8Array(0), wall: new Float32Array(0), index: new Uint32Array(0), v: 0, i: 0, mid:0, far:0, mesh: null, members: [] });
       const vertices = new Array(this.chunks.length).fill(0), indices = new Array(this.chunks.length).fill(0);
       for (const b of this.buildings) { vertices[b.chunk] += vertexCount(b); indices[b.chunk] += indexCount(b); this.chunks[b.chunk].members.push(b); }
       this.chunks.forEach((c, k) => { c.position = new Float32Array(vertices[k] * 3); c.normal = new Int8Array(vertices[k] * 3); c.tint = new Uint8Array(vertices[k] * 4); c.wall = new Float32Array(vertices[k] * 3); c.index = new Uint32Array(indices[k]); });
-      // Build outward from the middle of the map so the centre appears first.
-      this.buildings.sort((a, b) => Math.hypot((a.lon - CENTRE.lon) * 0.62, a.lat - CENTRE.lat) - Math.hypot((b.lon - CENTRE.lon) * 0.62, b.lat - CENTRE.lat));
+      // Each block has a single index buffer with successively finer skyline prefixes.
+      // Sort the blocks, not every footprint, by distance from the arrival point.
+      const distance=(c:Chunk)=>{
+        const b=c.members[0];
+        return b ? ((b.lon-start.lon)*.62)**2+(b.lat-start.lat)**2 : Infinity;
+      };
+      for(const c of this.chunks){
+        c.members.sort((a,b)=>b.height-a.height);
+        if(performance.now()-slice>4)await yieldToFlight();
+      }
+      this.buildings=this.chunks.slice().sort((a,b)=>distance(a)-distance(b)).flatMap(c=>c.members);
       for (const b of this.buildings) {
+        if(performance.now()-slice>4)await yieldToFlight();
         for (let gx = Math.floor(b.minLon * 400); gx <= Math.floor(b.maxLon * 400); gx++) for (let gy = Math.floor(b.minLat * 400); gy <= Math.floor(b.maxLat * 400); gy++) {
           const key = gx * 100003 + gy, list = this.cells.get(key); if (list) list.push(b); else this.cells.set(key, [b]);
         }
       }
       this.count = total;
-      this.regrade();
+      this.gradeRow=0;
+      while(this.gradeRow>=0){
+        this.gradeStep();
+        if(performance.now()-slice>4)await yieldToFlight();
+      }
       this.eye = this.londonEye();
       this.group.add(this.eye);
       this.ready = true;
@@ -134,7 +167,7 @@ export class City {
    * buildings in lumpy ground. Regrade the mapped area to a smooth street-level field (a low percentile of each
    * ~150 m cell), feathered into the surrounding terrain.
    */
-  private regrade() { this.gradeRow = 0; while (this.gradeRow >= 0) this.gradeStep(); }
+
   /** Rows of the street-level field still to sample after a terrain change; -1 when idle. */
   private gradeRow = -1;
   private gradeSamples: number[] = [];
@@ -220,7 +253,7 @@ export class City {
     }
     b.count = c.v - first;
   }
-  private finish(c: Chunk) {
+  private finish(c: Chunk, complete = false) {
     if (!c.v) return;
     const g = new T.BufferGeometry();
     g.setAttribute("position", new T.BufferAttribute(c.position.subarray(0, c.v * 3), 3));
@@ -232,7 +265,7 @@ export class City {
     if (c.mesh) { c.mesh.geometry.dispose(); c.mesh.geometry = g; } else { c.mesh = new T.Mesh(g, this.material); this.group.add(c.mesh); }
     // Once the city is complete only positions change (re-seating on new terrain), so the other buffers are dropped
     // from memory as soon as the GPU has them: about two thirds of the city's footprint.
-    if (this.built) {
+    if (complete) {
       for (const name of ["normal", "tint", "wall"]) (g.getAttribute(name) as T.BufferAttribute).onUpload(release);
       g.index!.onUpload(release);
       c.normal = new Int8Array(0); c.tint = new Uint8Array(0); c.wall = new Float32Array(0); c.index = new Uint32Array(0);
@@ -286,15 +319,23 @@ export class City {
     const distance = Math.hypot((loc.lon - CENTRE.lon) * 69, (loc.lat - CENTRE.lat) * 111);
     this.near = distance < 70 && altitude < 60000;
     this.group.visible = this.near && this.ready;
-    if (this.near && !this.ready) void this.load();
+    if (this.near && !this.ready) void this.load(loc);
     if (!this.group.visible) return;
     const started = performance.now();
     // Time-sliced extrusion keeps the frame rate while the city appears block by block.
     if (!this.built) {
-      let dirty = new Set<number>();
-      while (this.cursor < this.buildings.length && performance.now() - started < budgetMs) { const b = this.buildings[this.cursor++]; this.extrude(b); dirty.add(b.chunk); }
-      if (this.cursor >= this.buildings.length) { this.built = true; this.revision = -1; dirty = new Set(this.chunks.keys()); }
-      if (this.built || this.cursor % 6 < 3) for (const k of dirty) if (this.built || this.chunks[k].mesh === null || this.cursor % 2000 < 400) this.finish(this.chunks[k]);
+      let uploads=0;
+      while(this.cursor<this.buildings.length && uploads<4 && performance.now()-started<budgetMs){
+        const b=this.buildings[this.cursor++], c=this.chunks[b.chunk];
+        this.extrude(b);
+        if(b.height>=14)c.mid=c.i;
+        if(b.height>=28)c.far=c.i;
+        if(c.members.at(-1)===b){
+          this.finish(c,true);
+          uploads++;
+        }
+      }
+      if(this.cursor===this.buildings.length){ this.built=true; this.revision=-1; }
       this.seatEye();
     } else if (this.revision !== this.terrain.revision && time > this.refreshAt && this.refreshCursor < 0 && this.gradeRow < 0) this.gradeRow = 0;
     // Regrading after terrain streams in is spread over frames (a row at a time); buildings are reseated once it lands.
@@ -326,6 +367,15 @@ export class City {
     if (this.eye) {
       (this.eye.userData.wheel as T.Group).rotation.z = time * 0.0035;
       (this.eye.userData.white as T.MeshStandardMaterial).emissiveIntensity = this.night.value * 1.6; (this.eye.userData.pod as T.MeshStandardMaterial).emissiveIntensity = this.night.value * 2.5;
+    }
+    const eye=new T.Vector3(...body).sub(this.anchor);
+    this.omitFromMirror.length=0;
+    for(const c of this.chunks){
+      if(!c.mesh)continue;
+      const g=c.mesh.geometry, bounds=g.boundingSphere!;
+      const d=eye.distanceTo(bounds.center)-bounds.radius;
+      g.setDrawRange(0,d>4.5?c.far:d>2.2?c.mid:c.i);
+      if(d>1.45)this.omitFromMirror.push(c.mesh);
     }
     this.group.rotation.y = (time / EARTH.rotation) * Math.PI * 2;
     this.group.position.set(...bodyToInertial(this.anchor.toArray() as V, time, EARTH.rotation)).sub(new T.Vector3(...position));

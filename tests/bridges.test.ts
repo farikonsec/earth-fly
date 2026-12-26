@@ -32,3 +32,86 @@ test('missions: gates must be taken in order, the run is timed and the best time
  const{bridges,b}=make('tower'),run=new MissionRun(bridges),m=MISSIONS.find(m=>m.id==='under-tower')!;run.start(m,100);
  run.events([{type:'under',bridge:b,opening:1,clearance:5}],112.5);expect(run.status).toBe('done');expect(run.finished).toBeCloseTo(12.5,5);expect(run.hud(113)).toContain('complete');
  const thames=MISSIONS.find(m=>m.id==='thames-run')!;run.start(thames,0);run.events([{type:'under',bridge:make('london').b,opening:1,clearance:3}],5);expect(run.next).toBe(0);});
+
+test('guidance reacts to bank and rejects a bridge behind the pilot',()=>{
+ const {bridges,b}=make('tower'), o=b.openings.find(o=>o.index===b.spec.main)!;
+ const p=at(bridges,b,(o.x0+o.x1)/2,5,400), v=b.Z.clone().multiplyScalar(-100);
+ const level=bridges.approach('tower',p,v,0)!;
+ expect(level.seconds).toBeCloseTo(4);
+ expect(level.gap).toBeGreaterThan(0);
+ expect(level.top).toBeGreaterThan(0);
+ expect(bridges.approach('tower',p,v,.5)!.bottom).toBeLessThan(level.bottom);
+ expect(bridges.approach('tower',p,v.negate(),0)).toBeNull();
+});
+test('wind runs have independent splits and bests but unlock a single course',()=>{
+ const {bridges,b}=make('tower'),run=new MissionRun(bridges),course=MISSIONS.find(m=>m.id==='under-tower')!;
+ for(const [weather,finish] of [['calm',6],['storm',8]] as const){
+   run.conditions=weather; run.start(course,20);
+   run.events([{type:'under',bridge:b,opening:1,clearance:3}],20+finish);
+   expect(run.splits).toEqual([finish]);
+   expect(run.bestFor(course.id)).toBe(finish);
+ }
+ run.conditions='calm';expect(run.bestFor(course.id)).toBe(6);
+ expect(run.completions).toBe(1);
+});
+
+test("the same offset calls for opposite corrections when the approach reverses",()=>{
+  const {bridges,b}=make("tower");
+  const v=b.Z.clone().multiplyScalar(-100);
+  const inbound=bridges.approach("tower",at(bridges,b,45,5,500),v,0)!;
+  const outbound=bridges.approach("tower",at(bridges,b,45,5,-500),v.negate(),0)!;
+  expect(inbound.rightError).toBeGreaterThan(0);
+  expect(outbound.rightError).toBeLessThan(0);
+  expect(inbound.gap).toBeLessThan(0);
+});
+test("the training turn requires the marked span",()=>{
+  const {bridges,b}=make("tower"),run=new MissionRun(bridges);
+  run.start(MISSIONS.find(m=>m.id==="tower-turn")!,0);
+  run.events([{type:"under",bridge:b,opening:0,clearance:1}],8);
+  expect(run.status).toEqual("failed");
+});
+test("Westminster rewards a low flyover inside the displayed gate only",()=>{
+  const {bridges,b}=make("westminster"),run=new MissionRun(bridges);
+  run.start(MISSIONS.find(m=>m.id==="over-westminster")!,0);
+  const cross=(height:number)=>bridges.check(at(bridges,b,0,height,1),at(bridges,b,0,height,-1));
+  run.events(cross(200),4);expect(run.next).toBe(0);
+  run.events(cross(b.deckTop(0)+35),8);expect(run.status).toBe("done");
+});
+test("every marked underpass has a level slot for the aircraft",()=>{
+  for(const course of MISSIONS.filter(m=>m.id.startsWith("under-"))){
+    const {bridges,b}=make(course.gates[0]),o=b.openings.find(o=>o.index===b.spec.main)!;
+    const x=(o.x0+o.x1)/2, v=b.Z.clone().multiplyScalar(-95);
+    const pass=bridges.approach(b.spec.id,at(bridges,b,x,1.6,200),v,0)!;
+    expect(pass.gap).toBeGreaterThan(0);
+    expect(pass.top).toBeGreaterThan(0);
+    expect(pass.bottom).toBeGreaterThan(0);
+  }
+});
+test("waypoints check both flight height and range and must be taken in order",()=>{
+  for(const course of MISSIONS.filter(m=>m.waypoints)){
+    const {bridges}=make("tower"),run=new MissionRun(bridges);
+    run.start(course,0);
+    const first=course.waypoints![0];
+    run.visit(first.lat+5,first.lon,first.max,1);
+    run.visit(first.lat,first.lon,first.max+100,2);
+    expect(run.next).toBe(0);
+    for(const [i,p] of course.waypoints!.entries())run.visit(p.lat,p.lon,p.max,i+3);
+    expect(run.status).toBe("done");
+    expect(run.splits.length).toEqual(course.waypoints!.length);
+  }
+});
+test("Tower Bridge forecast includes the stone tower inside the main span", () => {
+  const {bridges,b}=make("tower");
+  const tower=b.boxes.find(k=>k.min.x>0 && k.max.y>50)!;
+  const ship=at(bridges,b,tower.min.x-14,4,200);
+  const forecast=bridges.approach("tower",ship,b.Z.clone().multiplyScalar(-100),0)!;
+  expect(forecast.gap).toBeLessThan(0);
+});
+test("bridge collision probes rotate with the wings in either direction",()=>{
+  const {bridges,b}=make("tower");
+  for(const side of [1,-1]){
+    const start=at(bridges,b,0,5,side*5),end=at(bridges,b,0,5,-side*5);
+    expect(bridges.check(start,end)[0]?.type).toBe("under");
+    expect(bridges.check(start,end,.48)[0]?.type).toBe("hit");
+  }
+});

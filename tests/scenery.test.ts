@@ -103,3 +103,12 @@ test("explicit location preparation finishes an existing terrain blend", () => {
   expect(t.height(lat, lon)).toBeCloseTo(1000);
   expect(t.previous).toBeNull();
 });
+test("Alpine relief is reported ready only once every tile that places its lakes is in use", () => {
+  const t = new Terrain(), add = (z: number, x: number, y: number) => t.tiles.set(`${z}/${x}/${y}`, { data: new Float32Array(1), z, x, y, loaded: 0 });
+  for (const x of [266, 267]) for (const y of [179, 180, 181]) add(9, x, y);
+  expect(t.alpsReady).toBe(false);
+  for (let x = 1067; x <= 1070; x++) for (let y = 721; y <= 725; y++) add(11, x, y);
+  expect(t.alpsReady).toBe(true);
+  t.tiles.delete("11/1068/723");
+  expect(t.alpsReady).toBe(false);
+});

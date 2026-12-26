@@ -1,6 +1,7 @@
 import * as T from "three";
 import { latLonToDir, bodyToInertial, dirToLatLon } from "./geo";
 import { EARTH } from "./earth";
+import { REVERSED_DEPTH, depthTexture } from "./depth";
 import type { V } from "./vector";
 import { siteAt, type WaterSite } from "./water-sites";
 import { overlayGLSL } from "./ground-overlay";
@@ -29,6 +30,7 @@ void main() {
 
 const fragment = /* glsl */ `
 uniform sampler2D reflectionMap;
+uniform sampler2D regionMask;
 uniform float masked, waveScale;
 uniform vec4 wake[24];
 uniform vec4 jetNow;
@@ -36,6 +38,7 @@ uniform vec3 bodyColor;
 varying vec2 vGeo;
 uniform float reflectionOn, time, hazeDensity, fadeStart, fadeEnd, skyLight;
 uniform vec2 waveOrigin;
+uniform vec4 deck[3], deckAxis[3];
 uniform vec3 camLocal, sunLocal, sunColor, skyHorizon, skyZenith, hazeColor;
 varying vec3 vLocal;
 varying vec4 vReflect;
@@ -53,6 +56,11 @@ void main() {
   float wet = 1.0;
   if (masked > 0.5) { applyOverlay(vec3(0.0), vGeo); wet = smoothstep(0.35, 0.65, overlayWater); if (wet < 0.01) discard; }
   // World-fixed wave coordinates in metres (east, north), continuous when the surface re-anchors.
+  else {
+    // The surveyed Thames outline is finer than the terrain grid, which would cut the bank into teeth.
+    vec2 t = (vGeo - vec2(-0.17, 51.475)) / vec2(0.18, 0.06), e = min(t, 1.0 - t);
+    if (min(e.x, e.y) > 0.0) { wet = smoothstep(0.4, 0.6, texture2D(regionMask, t).b); if (wet < 0.01) discard; }
+  }
   vec2 wp = vec2(vLocal.x, -vLocal.z) + waveOrigin;
   float footprint = max(length(dFdx(wp)), length(dFdy(wp)));
   // A spectrum of deep-water wind waves, 30 m down to 0.3 m, each moving at its own dispersion speed (w = sqrt(g k)),
@@ -114,6 +122,15 @@ void main() {
   vec3 glint = sunColor * D * Fs * nl / (4.0 * nv + 0.0001) * (1.0 - mirrored.a) * step(0.0, sunLocal.y);
   vec3 color = mix(body, reflected, F) + min(glint, vec3(60.0));
   color = mix(color, skyHorizon * 0.55 + sunColor * 0.12 * max(sunLocal.y, 0.0), foam * 0.85);
+  // Three nearby deck footprints, projected along the actual sun vector.
+  float shade=0.;
+  for(int i=0;i<3;i++){
+    vec2 rel=vLocal.xz-deck[i].xy;
+    vec2 axis=deckAxis[i].xy;
+    vec2 d=abs(vec2(dot(rel,axis),dot(rel,vec2(-axis.y,axis.x))))-deck[i].zw;
+    shade=max(shade,deckAxis[i].z*(1.-smoothstep(-1.,2.,max(d.x,d.y))));
+  }
+  color*=1.-.43*shade;
   color = mix(color, hazeColor, 1.0 - exp(-dist * 0.000012 * hazeDensity));
   gl_FragColor = vec4(color, wet * (1.0 - smoothstep(fadeStart, fadeEnd, length(toEye.xz))));
   #include <tonemapping_fragment>
@@ -127,11 +144,13 @@ void main() {
  */
 export class WaterSurface {
   mesh: T.Mesh; active = false;
-  private target = new T.WebGLRenderTarget(1, 1, { type: T.HalfFloatType });
+  private target = new T.WebGLRenderTarget(1, 1, { type: T.HalfFloatType, ...(REVERSED_DEPTH ? { depthTexture: depthTexture() } : {}) });
   private mirror = new T.PerspectiveCamera();
   private textureMatrix = new T.Matrix4();
   private uniforms = {
     reflectionMap: { value: this.target.texture }, textureMatrix: { value: this.textureMatrix }, reflectionOn: { value: 1 },
+    deck:{value:Array.from({length:3},()=>new T.Vector4())},
+    deckAxis:{value:Array.from({length:3},()=>new T.Vector4(0,0,0,0))},
     time: { value: 0 }, waveOrigin: { value: new T.Vector2() }, camLocal: { value: new T.Vector3() }, sunLocal: { value: new T.Vector3(0, 1, 0) },
     sunColor: { value: new T.Color() }, skyHorizon: { value: new T.Color() }, skyZenith: { value: new T.Color() }, hazeColor: { value: new T.Color() },
     wake: { value: Array.from({ length: 24 }, () => new T.Vector4()) }, jetNow: { value: new T.Vector4() },
@@ -203,6 +222,23 @@ export class WaterSurface {
     this.uniforms.skyZenith.value.setRGB(haze.r * 0.42, haze.g * 0.68, haze.b * 1.3);
     this.uniforms.hazeColor.value.copy(haze); this.uniforms.hazeDensity.value = hazeDensity; this.uniforms.skyLight.value = skyLight;
   }
+  deckShadows(bridges:readonly import("./bridges").Bridge[]){
+    const sun=this.uniforms.sunLocal.value;
+    const axes=this.uniforms.deckAxis.value;
+    for(const a of axes)a.z=0;
+    if(sun.y<.02)return;
+    const inv=this.mesh.quaternion.clone().invert();
+    const near=bridges.filter(b=>b.group?.visible && b.group.position.lengthSq()<3.24)
+      .sort((a,b)=>a.group!.position.lengthSq()-b.group!.position.lengthSq());
+    for(let i=0;i<Math.min(3,near.length);i++){
+      const b=near[i], g=b.group!;
+      const c=g.position.clone().sub(this.mesh.position).applyQuaternion(inv).multiplyScalar(1000);
+      const axis=new T.Vector3(1,0,0).applyQuaternion(g.quaternion).applyQuaternion(inv);
+      c.addScaledVector(sun,-b.deckTop(0)/sun.y);
+      this.uniforms.deck.value[i].set(c.x,c.z,b.length*.5,b.width*.5);
+      axes[i].set(axis.x,axis.z,T.MathUtils.smoothstep(sun.y,.02,.19)*(1-T.MathUtils.smoothstep(i===2?g.position.length()+.4:g.position.length(),.6,1.8)),0);
+    }
+  }
   private reflectFrame = 0;
   /** Renders the mirror image of the given scenes across the water plane (Lengyel oblique clipping keeps the riverbed out). */
   private frustum = new T.Frustum(); private viewProjection = new T.Matrix4();
@@ -213,7 +249,7 @@ export class WaterSurface {
   reflect(renderer: T.WebGLRenderer, camera: T.PerspectiveCamera, scenes: T.Scene[], scale = 0.5, hide: T.Object3D[] = []) {
     if (!this.active) return;
     // No water in view (looking up, or the surface behind the camera): skip the mirror pass entirely.
-    this.frustum.setFromProjectionMatrix(this.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+    this.frustum.setFromProjectionMatrix(this.viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse), T.WebGLCoordinateSystem, REVERSED_DEPTH);
     if (!this.frustum.intersectsObject(this.mesh)) { this.reflectFrame = 0; return; } // redraw as soon as it is back in view
     const size = renderer.getDrawingBufferSize(new T.Vector2()), w = Math.max(1, Math.round(size.x * scale)), h = Math.max(1, Math.round(size.y * scale));
     if (this.target.width !== w || this.target.height !== h) this.target.setSize(w, h);
@@ -234,8 +270,15 @@ export class WaterSurface {
     // Oblique near plane on the water surface (lifted a few centimetres so the waterline does not clip).
     const plane = new T.Plane().setFromNormalAndCoplanarPoint(normal, point.clone().addScaledVector(normal, -0.00003)).applyMatrix4(m.matrixWorldInverse);
     const clip = new T.Vector4(plane.normal.x, plane.normal.y, plane.normal.z, plane.constant), e = m.projectionMatrix.elements;
-    const q = new T.Vector4((Math.sign(clip.x) + e[8]) / e[0], (Math.sign(clip.y) + e[9]) / e[5], -1, (1 + e[10]) / e[14]);
-    clip.multiplyScalar(2 / clip.dot(q)); e[2] = clip.x; e[6] = clip.y; e[10] = clip.z + 1; e[14] = clip.w;
+    if (REVERSED_DEPTH) {
+      // Depth runs from 1 on the water plane to 0 at the far corner of the view.
+      (m as unknown as { _reversedDepth: boolean })._reversedDepth = true;
+      const k = 1 / (clip.x * (Math.sign(clip.x) + e[8]) / e[0] + clip.y * (Math.sign(clip.y) + e[9]) / e[5] - clip.z + clip.w / m.far);
+      e[2] = -k * clip.x; e[6] = -k * clip.y; e[10] = -1 - k * clip.z; e[14] = -k * clip.w;
+    } else {
+      const q = new T.Vector4((Math.sign(clip.x) + e[8]) / e[0], (Math.sign(clip.y) + e[9]) / e[5], -1, (1 + e[10]) / e[14]);
+      clip.multiplyScalar(2 / clip.dot(q)); e[2] = clip.x; e[6] = clip.y; e[10] = clip.z + 1; e[14] = clip.w;
+    }
     const previous = renderer.getRenderTarget(), clearColor = renderer.getClearColor(new T.Color()), clearAlpha = renderer.getClearAlpha();
     this.mesh.visible = false;
     renderer.setRenderTarget(this.target); renderer.setClearColor(0x000000, 0); renderer.clear(true, true, false);

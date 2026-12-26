@@ -1,3 +1,4 @@
+import { sceneDepthGLSL } from "./depth";
 import * as T from "three";
 
 /**
@@ -244,9 +245,9 @@ void main(){
 export const nukeFragment = /* glsl */ `
 precision highp float;precision highp sampler3D;
 varying vec2 vUv;
-uniform sampler2D tDepth;uniform sampler3D noiseMap;
+uniform highp sampler2D tDepth;uniform sampler3D noiseMap;
 uniform mat4 inverseProjection;uniform mat4 cameraWorld;
-uniform vec3 centre;uniform vec3 axisX;uniform vec3 axisY;uniform vec3 axisZ;uniform vec3 sunDirection;uniform vec3 sunLight;uniform vec3 skyLight;uniform vec3 hazeColor;uniform vec3 fire;
+${sceneDepthGLSL}uniform vec3 centre;uniform vec3 axisX;uniform vec3 axisY;uniform vec3 axisZ;uniform vec3 sunDirection;uniform vec3 sunLight;uniform vec3 skyLight;uniform vec3 hazeColor;uniform vec3 fire;
 uniform float depthScale;uniform float hazeK;uniform float age;uniform float fade;
 uniform vec4 cap;uniform vec4 stem;uniform vec4 surge;uniform vec4 shock;uniform vec2 bound;
 vec2 sphere(vec3 o,vec3 d,float r){float b=dot(o,d),q=b*b-dot(o,o)+r*r;if(q<0.)return vec2(1e8,-1e8);float s=sqrt(q);return vec2(-b-s,-b+s);}
@@ -281,7 +282,7 @@ vec3 field(vec3 l,bool fine){
 void main(){
   vec4 v=inverseProjection*vec4(vUv*2.-1.,1.,1.);
   vec3 rayView=normalize(v.xyz),ray=normalize(mat3(cameraWorld)*rayView);
-  float depth=texture2D(tDepth,vUv).r,limit=1e5;bool solid=depth<.99999;
+  float depth=sceneDepth(tDepth,vUv),limit=1e5;bool solid=depth<.99999;
   if(solid)limit=(exp2(depth*depthScale)-1.)/max(.05,-rayView.z);
   vec3 o=-centre,lo=vec3(dot(o,axisX),dot(o,axisY),dot(o,axisZ)),ld=vec3(dot(ray,axisX),dot(ray,axisY),dot(ray,axisZ));
   vec3 sunLocal=vec3(dot(sunDirection,axisX),dot(sunDirection,axisY),dot(sunDirection,axisZ)),firePos=vec3(0.,cap.x,0.);

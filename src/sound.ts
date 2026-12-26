@@ -143,7 +143,7 @@ export class FlightSound {
     speed: number,
     density: number,
     paused: boolean,
-    hover: boolean,
+    hover: boolean, rain=0, gust=0, load=0,
   ) {
     const c = this.context;
     if (!c || !this.gain) return;
@@ -160,12 +160,12 @@ export class FlightSound {
       0.2,
     );
     this.windGain!.gain.setTargetAtTime(
-      Math.min(0.3, (speed / 180) ** 2 * density * 0.13),
+      Math.min(.36, (speed / 180) ** 2 * density * .105 + density*(rain*.105+gust*.04+load*.012)),
       t,
       0.2,
     );
     this.filter!.frequency.setTargetAtTime(
-      150 + Math.min(2400, speed * 6),
+      150 + Math.min(2800, speed * 6 + rain*540 + gust*340),
       t,
       0.3,
     );

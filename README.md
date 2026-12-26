@@ -43,7 +43,12 @@ Full-size MP4 versions are in [media/video](media/video).
 
 ## How to play
 
-Press Space to start. The aircraft flies itself level, so you only steer.
+Press Space to pause or resume. Try **Missions → London skyline** for a first flight. In **Settings → Handling**, choose how the aircraft responds to the keyboard, mouse, gamepad or touch stick.
+
+- **Smooth** (default) holds a bank while you steer. Release the controls to ease back to level flight. Tap W or S for small height changes. A sustained climb costs airspeed, so add thrust as needed. Near the ground, the aircraft limits bank to protect the wingtips.
+- **Agile** gives you continuous rolls and loops. **Direct** in the Controls menu bypasses the handling selector and uses its own key bindings.
+
+Smooth assistance fades out at high speeds, in thin air and in steep attitudes. Lowering the gear leaves the glide path to you. Bridge missions have their own low-level height hold. Use gentle left and right corrections to line up with each opening.
 
 | Key | Action |
 |---|---|

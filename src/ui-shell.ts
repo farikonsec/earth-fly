@@ -7,6 +7,7 @@
  * of main.ts's wiring keeps working.
  */
 export interface ShellApi {
+  steer(x: number, y: number): void;
   paused(): boolean;
   setPaused(on: boolean): void;
   /** A mission, operation, dogfight or tour is running and can be ended from the menu. */
@@ -107,8 +108,18 @@ export class Shell {
       { id: "aircraft", label: "Aircraft", build: (b) => {
         const row = document.createElement("div"); row.className = "menu-toggles"; b.append(row);
         move(row, "gear", "torch", "assist");
+        b.insertAdjacentHTML("beforeend", `<div class="menu-fields">
+          <label class="field">WORLD<select id="flight-world"><option value="explore">Explore</option><option value="patrol">Patrol</option></select></label>
+          <label class="field">WEATHER<select id="weather"><option value="calm">Calm</option><option value="breeze">Crosswind</option><option value="rain">Showers</option><option value="storm">Thunderstorm</option></select></label>
+          <label class="field">LIVERY<select id="livery"><option value="ceramic">Ceramic</option><option value="ocean">Atlantic · 1 course</option><option value="ember">Ember · 3 courses</option></select></label>
+        </div><div class="flight-checks">
+          <label><input type="checkbox" id="director"> Cinematic cameras</label>
+          <label><input type="checkbox" id="ghost" checked> Personal ghost</label>
+          <label><input type="checkbox" id="places" checked> Place names</label>
+        </div><p id="logbook"></p>`);
         const presets = document.createElement("div"); presets.className = "menu-row"; b.append(presets);
         move(presets, "#desk label.field:has(#scenario)", "restart");
+
         // Kept for their handlers and state; the action bar shows them.
         const hidden = document.createElement("div"); hidden.hidden = true; b.append(hidden); move(hidden, "pause", "super-toggle", "view-bar");
       } },
@@ -116,13 +127,15 @@ export class Shell {
         const row = document.createElement("div"); row.className = "menu-toggles"; b.append(row);
         move(row, "sound", "motion-effects", "clean");
         const fields = document.createElement("div"); fields.className = "menu-fields"; b.append(fields);
-        move(fields, "#desk label.field:has(#controls)", "#desk label.field:has(#warp)", "#desk label.field:has(#solar-time)");
+        move(fields, "#desk label.field:has(#controls)", "#desk label.field:has(#handling)", "#desk label.field:has(#warp)", "#desk label.field:has(#solar-time)");
         const save = document.createElement("div"); save.className = "menu-toggles"; b.append(save); move(save, "save", "resume");
         const foot = document.createElement("div"); foot.className = "menu-foot"; b.append(foot); move(foot, "fps", "credits-toggle");
       } },
       { id: "help", label: "Controls", build: (b) => {
         b.insertAdjacentHTML("beforeend", `<dl class="keys">
-          <dt>W A S D / arrows</dt><dd>Pitch and roll</dd><dt>Q E</dt><dd>Yaw</dd><dt>− =</dt><dd>Thrust</dd><dt>Shift · Ctrl</dt><dd>Boost · airbrake</dd>
+          <dt>W A S D / arrows</dt><dd>Pitch and bank</dd>
+          <dt>Smooth</dt><dd>Release to level in normal flight with gear up</dd>
+          <dt>Agile</dt><dd>Full rolls and loops</dd><dt>Q E</dt><dd>Yaw</dd><dt>− =</dt><dd>Thrust</dd><dt>Shift · Ctrl</dt><dd>Boost · airbrake</dd>
           <dt>Z · X · C</dt><dd>Gun · missile · lock</dd><dt>G · V · M</dt><dd>Gear · land assist · torch</dd><dt>1–8</dt><dd>Camera</dd><dt>Y</dt><dd>Superspeed</dd>
           <dt>Space</dt><dd>Pause</dd><dt>H</dt><dd>Hide HUD</dd><dt>Esc</dt><dd>Menu</dd></dl>`);
         move(b, "help-button");
@@ -159,23 +172,36 @@ export class Shell {
   private touchControls() {
     document.body.classList.add("touch-ui");
     const stick = document.createElement("div"); stick.id = "touch-stick"; stick.innerHTML = "<i></i>"; document.body.append(stick);
-    const knob = stick.querySelector("i") as HTMLElement, held = new Set<string>();
-    const press = (key: string, on: boolean) => {
-      if (on === held.has(key)) return;
-      if (on) held.add(key); else held.delete(key);
-      dispatchEvent(new KeyboardEvent(on ? "keydown" : "keyup", { key }));
-    };
+    const knob = stick.querySelector("i") as HTMLElement;
     let pointer = -1;
     const move = (e: PointerEvent) => {
-      const r = stick.getBoundingClientRect(), max = r.width / 2, dx = e.clientX - (r.left + max), dy = e.clientY - (r.top + max), d = Math.hypot(dx, dy), k = Math.min(1, max / Math.max(d, 1));
-      knob.style.transform = `translate(${dx * k}px, ${dy * k}px)`;
-      const x = dx / max, y = dy / max, dead = 0.28;
-      press("a", x < -dead); press("d", x > dead); press("w", y < -dead); press("s", y > dead); // up climbs, as the old arrow pad did
+      if(e.pointerId !== pointer) return;
+      const r = stick.getBoundingClientRect(), radius = Math.max(1, r.width / 2);
+      const dx = (e.clientX - r.left) / radius - 1, dy = (e.clientY - r.top) / radius - 1;
+      const d = Math.hypot(dx, dy), extent = Math.min(1, d);
+      const x = dx / (d || 1), y = dy / (d || 1);
+      knob.style.transform = `translate(${x * extent * radius}px, ${y * extent * radius}px)`;
+      const amount = Math.max(0, (extent - .09) / .91);
+      this.api.steer(x * amount, y * amount);
     };
-    stick.addEventListener("pointerdown", (e) => { pointer = e.pointerId; move(e); e.preventDefault(); try { stick.setPointerCapture(pointer); } catch { /* pointer already gone */ } });
-    stick.addEventListener("pointermove", (e) => { if (e.pointerId === pointer) move(e); });
-    const release = () => { pointer = -1; knob.style.transform = ""; for (const k of [...held]) press(k, false); };
-    stick.addEventListener("pointerup", release); stick.addEventListener("pointercancel", release);
+    stick.addEventListener("pointerdown", (e) => {
+      if(pointer !== -1) return;
+      pointer = e.pointerId;
+      e.preventDefault();
+      try { stick.setPointerCapture(pointer); } catch { /* pointer already gone */ }
+      move(e);
+    });
+    stick.addEventListener("pointermove", move);
+    const release = (e?: PointerEvent) => {
+      if(e && e.pointerId !== pointer) return;
+      pointer = -1;
+      knob.style.transform = "";
+      this.api.steer(0, 0);
+    };
+    stick.addEventListener("pointerup", release);
+    stick.addEventListener("pointercancel", release);
+    stick.addEventListener("lostpointercapture", release);
+    window.addEventListener("blur", () => release());
 
     const slider = document.createElement("div"); slider.id = "touch-thrust"; slider.innerHTML = "<b>0%</b><i></i>"; document.body.append(slider);
     const fill = slider.querySelector("i") as HTMLElement, readout = slider.querySelector("b") as HTMLElement, range = $("throttle") as HTMLInputElement | null;

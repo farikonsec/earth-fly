@@ -32,7 +32,7 @@ import { BoomFx } from "./boom";
 import { WorldDetail } from "./world-detail";
 import { Ships } from "./ships";
 import { GroundOverlay, overlayGLSL } from "./ground-overlay";
-import { Bridges } from "./bridges";
+import { Bridges, flyovers } from "./bridges";
 import { WaterSurface } from "./water";
 import { makeDraggable } from "./draggable";
 import { arrangeHud } from "./hud-layout";
@@ -70,7 +70,7 @@ import {
 } from "./geo";
 import {
   advanceFlight,
-  FlightControl,
+  FlightControl, smoothFlight, engineAcceleration,
   descentAssist,
   entryAttitude,
   atmosphereVelocity,
@@ -79,8 +79,12 @@ import {
   type FlightTelemetry,
 } from "./flight";
 import { createSpaceplane } from "./spaceplane";
+import {FlightRecord,ghostJet} from "./flight-record";
+import {weatherAt, type Sky} from "./weather";
 import { LITE } from "./device";
 import { atmosphere } from "./atmosphere";
+import { SunShade } from "./sun-shade";
+import { DEPTH_FAR, DEPTH_NEAR, REVERSED_DEPTH } from "./depth";
 import { add, mul, len, type V } from "./vector";
 const $ = (id: string) => document.getElementById(id)!;
 const select = (id: string) => $(id) as HTMLSelectElement;
@@ -126,17 +130,36 @@ wideImagery.fixedZoom=9;satellite.boost=LITE?0:1;
 const nearImagery=new SatelliteImagery();nearImagery.boost=LITE?0:1;nearImagery.fixedZoom=17;
 let weaponAim=new T.Vector3(0,0,-1),gunHeld=false,missileHeld=false,aimPointer:{x:number;y:number}|null=null;
 const pilotInput = new PilotInput(), sonic = new SonicFeedback();
+const touchAim = new T.Vector2();
 const mouseAim = { active: false, x: 0, y: 0, originX: 0, originY: 0 };
+let smoothHandling = true;
+let handlingWeight = 0;
 let controlStyle: ControlStyle = 'game', motionEffects = !matchMedia('(prefers-reduced-motion: reduce)').matches;
-let enginePower=0,boostPower=0;
+let enginePower=0,boostPower=0,assistPush=0;
+let sky:Sky='calm', weather=weatherAt(sky,state.p,0,0,0), patrol=false;
+let director=false, nextCut=0, autoCut=false;
+function setPatrol(enabled:boolean) {
+  patrol=enabled;
+  document.body.classList.toggle('exploring',!enabled);
+  for(const group of [sams.group,raid.group,hunt.group,allied.group,fleets.group])group.visible=enabled;
+  surface.decks=enabled?fleets.decks():null;
+  fleetLabels.hidden=!enabled;
+  if(!enabled){
+    combat.clear(); hunt.stop();ops.id='';ops.status='idle';
+    $('raid-status').hidden=$('sonar-panel').hidden=true;
+    audio.bomberSound(0,0);
+  }
+  if($('flight-world'))select('flight-world').value=enabled?'patrol':'explore';
+}
 let onGround = false;
 let deliveredThrottle = 0, airbrake = 0, lastEffectsTime = 0, boostActive = false;
 try {
+  smoothHandling = localStorage.getItem('earth-fly-handling') !== 'agile';
   const savedStyle = localStorage.getItem('earth-fly-controls');
   if (savedStyle === 'game' || savedStyle === 'mouse' || savedStyle === 'direct') controlStyle = savedStyle;
   const motion = localStorage.getItem('earth-fly-motion'); if (motion !== null) motionEffects = motion === 'true';
 } catch {}
-function clearPilot() { gunHeld=missileHeld=false;aimPointer=null; keys.clear(); pilotInput.reset(); mouseAim.active = false; mouseAim.x = mouseAim.y = 0; drag = false; }
+function clearPilot() { gunHeld=missileHeld=false;aimPointer=null; keys.clear(); touchAim.set(0, 0); pilotInput.reset(); mouseAim.active = false; mouseAim.x = mouseAim.y = 0; drag = false; }
 const audio = new FlightSound(),
   instruments = new Instruments(),
   imagery = new Imagery();
@@ -146,9 +169,10 @@ let imageryRevision = -1,
   streamClock = 0,
   cameraSet = false,
   solarOffset = 0,
-  epoch = middayEpoch();
+  epoch = flightEpoch(51.48, -0.18);
 /** Today's date (keeps the satellite catalogue current) at London midday, so every new flight starts in daylight. */
-function middayEpoch() { const d = new Date(); d.setUTCHours(12, 15, 0, 0); return d; }
+/** Mid-afternoon in local summer: the sun is about 35° up and off to one side, so buildings and hills show their shape. */
+function flightEpoch(lat: number, lon: number) { return new Date(Date.UTC(new Date().getUTCFullYear(), lat < 0 ? 11 : 5, 21) + (16.5 - lon / 15) * 3600000); }
 let tour:WorldTour|null=null,effectiveRate=1,tourReturnPaused=false,tourLaunching=false;
 const chaseRotation = new T.Quaternion();
 const errors: string[] = [];
@@ -170,11 +194,12 @@ const MAX_PIXEL_RATIO = 1.5, MIN_PIXEL_RATIO = 0.7;
  * next tier at its edge. The tier reached is remembered, so the next session starts where this machine settled.
  */
 const TIERS = [{ name: 'low', min: 0.7, max: 1.0, reflect: 0.3 }, { name: 'medium', min: 0.85, max: 1.25, reflect: 0.4 }, { name: 'high', min: 1.1, max: MAX_PIXEL_RATIO, reflect: 0.5 }];
-let tier = (() => { try { const t = Number(localStorage.getItem('earth-fly-tier')); return Number.isInteger(t) && t >= 0 && t <= 2 ? t : 2; } catch { return 2; } })();
+let tier = (() => { try { const t = Number(localStorage.getItem('earth-fly-tier') ?? (LITE ? '0' : '1')); return Number.isInteger(t) && t >= 0 && t <= 2 ? t : 2; } catch { return 2; } })();
 const saveTier = () => { try { localStorage.setItem('earth-fly-tier', String(tier)); } catch { /* storage blocked */ } };
 const renderer = new T.WebGLRenderer({
   antialias: false,
-  logarithmicDepthBuffer: true,
+  logarithmicDepthBuffer: !REVERSED_DEPTH,
+  reversedDepthBuffer: REVERSED_DEPTH,
   powerPreference: "high-performance",
 });
 // Checking link status after every compile forces the driver to finish it at once; keep the check for development.
@@ -203,9 +228,10 @@ const scene = new T.Scene(),
   camera = new T.PerspectiveCamera(
     55,
     innerWidth / innerHeight,
-    0.0005,
-    1000000,
+    DEPTH_NEAR,
+    DEPTH_FAR,
   );
+if(REVERSED_DEPTH){(camera as unknown as {_reversedDepth:boolean})._reversedDepth=true;camera.updateProjectionMatrix();}
 const globe = new T.Group();
 scene.add(globe);
 const lightDir = new T.Vector3(1, 0.6, -0.2).normalize();
@@ -227,6 +253,7 @@ const nuke=new Nuke((p,t)=>surface.radiusM(inertialToBody(vec(p),t,EARTH.rotatio
   (b,t)=>new T.Vector3(...bodyToInertial(vec(b),t,EARTH.rotation)),(p,t)=>new T.Vector3(...inertialToBody(vec(p),t,EARTH.rotation)));
 shipScene.add(nuke.group);let nukeFlash=0,craterAt=-1,nukeNote='',nukeNoteUntil=0;
 function dropNuke(){
+ if(!patrol)return;
   if(paused||!ready||state.status!=='flying')return;
   const say=(text:string)=>{nukeNote=text;nukeNoteUntil=performance.now()+2500;};
   if(!nuke.armed){say('☢ ONE IN THE AIR ALREADY');return;}
@@ -278,7 +305,9 @@ function sonicBoom(){const air=new T.Vector3(...state.v).sub(new T.Vector3(...at
 type View='chase'|'close'|'cockpit'|'wing'|'top'|'nose'|'flyby'|'planet';
 const VIEWS:{id:View;label:string}[]=[{id:'chase',label:'Chase'},{id:'close',label:'Close'},{id:'cockpit',label:'Cockpit'},{id:'wing',label:'Wing'},{id:'top',label:'Top'},{id:'nose',label:'Nose'},{id:'flyby',label:'Flyby'},{id:'planet',label:'Planet'}];
 let cameraView:View='chase';const flybyPoint=new T.Vector3();let flybyUntil=-1,flybyClock=0;
-function setView(view:View){cameraView=view;cameraMode=view==='cockpit'||view==='planet'?view:'chase';yaw=orbitPitch=0;zoom=1;flybyUntil=-1;const pick=$('camera') as HTMLSelectElement|null;if(pick)pick.value=view;
+function setView(view:View){
+ if(!autoCut){director=false;if($("director"))input("director").checked=false;}
+ cameraView=view;cameraMode=view==='cockpit'||view==='planet'?view:'chase';yaw=orbitPitch=0;zoom=1;flybyUntil=-1;const pick=$('camera') as HTMLSelectElement|null;if(pick)pick.value=view;
  document.querySelectorAll<HTMLButtonElement>('#view-bar button').forEach(b=>b.classList.toggle('on',b.dataset.view===view));document.body.dataset.view=view;}
 /** Puts the aircraft back in the air 1.5 km above the wreck, on the same heading. */
 function respawn(){const loc=dirToLatLon(inertialToBody(state.p,state.t,EARTH.rotation)),north=new T.Vector3(0,1,0),u=new T.Vector3(...state.p).normalize(),f=new T.Vector3(0,0,-1).applyQuaternion(rotation),e=north.clone().cross(u).normalize(),n=u.clone().cross(e);const heading=(Math.atan2(f.dot(e),f.dot(n))*180/Math.PI+360)%360;
@@ -426,6 +455,7 @@ const city = new City(surface);
 terrainScene.add(city.group);
 const detail = new WorldDetail(surface, city);
 terrainScene.add(detail.group);
+const sunShade=new SunShade(renderer,post.scene,detail.correction);sunShade.enabled=!LITE;
 const groundOverlay = new GroundOverlay();groundOverlay.skipWater.push([-0.17,51.475,0.01,51.535]);
 const bridges = new Bridges(surface);terrainScene.add(bridges.group);
 const surfaceTraffic=new SurfaceTraffic(surface,detail,bridges);terrainScene.add(surfaceTraffic.group);combat.blast=p=>surfaceTraffic.view.blast(p);
@@ -472,7 +502,7 @@ const OPS=[
     ops.check=()=>state.status==='landed'&&surface.deckAt(...latLon())>0?{now:'',done:'on deck · welcome aboard'}:{now:`deck ${g.distance.toFixed(1)} km · heading ${Math.round((g.spec.heading+360)%360)}°`};}},
 ];
 function latLon():[number,number]{const l=dirToLatLon(inertialToBody(state.p,state.t,EARTH.rotation));return [l.lat,l.lon];}
-async function startOps(o:typeof OPS[number]){if(o.id!=='sub-hunt')hunt.stop();ops.id=o.id;ops.title=o.title;ops.status='idle';ops.line='';ops.restart=()=>void startOps(o);await o.start();ops.status='flying';opsSince=performance.now();worldPlace=o.title;}
+async function startOps(o:typeof OPS[number]){setPatrol(true);if(o.id!=='sub-hunt')hunt.stop();ops.id=o.id;ops.title=o.title;ops.status='idle';ops.line='';ops.restart=()=>void startOps(o);await o.start();ops.status='flying';opsSince=performance.now();worldPlace=o.title;}
 raid.onRelease=(p,v)=>{if(nuke.armed)nuke.drop(p,v,p.clone().normalize().negate(),state.t);};
 /** Ships, the raid and their on-screen tags, once per frame. */
 /** The sonar panel: stores, contacts with range, bearing and depth, the predicted effect of a drop, and the event log. */
@@ -505,8 +535,11 @@ function runWarfare(worldDt:number,shipP:T.Vector3,alt:number){
   const text=band&&performance.now()<raidNoteUntil?`⚠ WHITE SWANS · ${Math.max(0,raid.distance).toFixed(0)} km from London · ${Math.floor(eta/60)}:${String(Math.floor(eta%60)).padStart(2,'0')}`:'';
   status.hidden=!text||clean;if(status.textContent!==text)status.textContent=text;
 }
-const water = new WaterSurface(groundOverlay.uniforms),waterScene=new T.Scene(),wash=new JetWash();waterScene.add(water.mesh,wash.mesh);
+const water = new WaterSurface({...groundOverlay.uniforms,regionMask}),waterScene=new T.Scene(),wash=new JetWash();waterScene.add(water.mesh,wash.mesh);
 let overWaterAt=-1,overWater=false;
+const runRecord=new FlightRecord(), previousRun=new FlightRecord(), ghost=ghostJet();
+terrainScene.add(ghost);
+let replayAt=-1, replayStart=0, replayEnd=0, replayPaused=false;
 const missions = new MissionRun(bridges);let bridgePrev: T.Vector3 | null = null, bridgeFlash = 0, holdAgl: number | null = null, missionTrim: number | null = null, holdI = 0, holdVs = 0, holdAcc = 0;
 city.exclude = (lat, lon) => bridges.covers(lat, lon); detail.exclude = city.exclude;
 const ships = new Ships();ships.sunk=(lat,lon)=>surface.blast(lat,lon)>.25;
@@ -601,6 +634,8 @@ terrainMaterial.onBeforeCompile = (shader) => {
     vec2 thamesUV=(vGeography-vec2(-.17,51.475))/vec2(.18,.06);
     float thames=0.;if(all(greaterThanEqual(thamesUV,vec2(0.)))&&all(lessThanEqual(thamesUV,vec2(1.))))thames=texture2D(regionMask,thamesUV).b;
     waterBlend=max(waterBlend,thames);
+    // Open the ground along the surveyed bank; the water surface behind it fills the gap.
+    if(planeWater>.5&&thames>.5&&viewDistance<4.4)discard;
     float rawWater=waterBlend;
     waterBlend=smoothstep(.35,.65,waterBlend);
     // Fine satellite land colour protects small islands missing from the coarse ocean mask.
@@ -694,7 +729,7 @@ const terrainBuilder = new TerrainBuilder((mesh, request) => {
   displayedGeneration = surface.generation;
   displayedImageryRevision=imagery.revision;
   surface.transitionReady = true;
-  patchReady = true;
+  patchReady = true; placing=false;
   return true;
 });
 function invalidatePatch() {
@@ -788,13 +823,48 @@ function prepareGroundStart() {
       : "Landing site too uneven for the gear";
   }
 }
+const alpinePresets = new Set(["alps","valley","slope"]);
+let placing = false;
+/** Puts the Alpine lakes and forest on the measured relief once its tiles are in use. */
+function settleAlps() {
+  if (scenery.settled || !surface.alpsReady || !scenery.settle()) return;
+  terrainBuilder.resendWater();
+}
+async function startPreset(name:string) {
+  if (name === 'caspian') return flyCaspian();
+  const operation=++destinationEpoch;
+  missions.stop(); ops.id=''; hunt.stop();
+  clearPilot();
+  const alpine=alpinePresets.has(name);
+  if (alpine) {
+    paused=true;
+    const button=$('restart') as HTMLButtonElement;
+    const title=button.textContent;
+    button.disabled=true;button.textContent='Loading relief…';
+    try {
+      await surface.warmAlps();
+      if (operation!==destinationEpoch) return;
+      surface.applyStaged(true,46.55,8);
+      settleAlps();
+      void imagery.warm(46.55,8);
+    } finally { button.disabled=false; button.textContent=title; }
+  }
+  if(operation!==destinationEpoch)return;
+  reset(name);
+  if(alpine) {
+    placing=true;
+    updatePatch();
+  }
+}
 function reset(name = select("scenario").value) {
+  placing=false;nextCut=6;assistPush=handlingWeight=0; stopReplay(); missions.stop();bridgePrev=null;bridgeFlash=0;
   supercruise.stop();combat.clear();worldPlace="";
   if(name==='caspian'){void flyCaspian();return;}
   if(name==='summit')name='valley';
   destinationEpoch++;activeSummit=null;activeCaspian=false;activeCrest=null;crestApproach=false;imagery.focusSummit=null;
   tour=null;$("tour-status").hidden=true;
   cameraSet = false;flightMap.reset();
+  flightMap.span=name==='orbit'?40:name==='overview'?110:name==='entry'?10:alpinePresets.has(name)?.35:2;
   select("scenario").value = name;
   state.t = 0;streamClock=0;
   trails.reset();sonic.reset(); enginePower=0;boostPower=0;deliveredThrottle = airbrake = 0; lastEffectsTime = 0; boostActive = false;
@@ -892,12 +962,18 @@ function stepPhysics(dt: number) {
   const pad = navigator.getGamepads?.()[0];
   const dead = (v: number) => Math.abs(v) < .12 ? 0 : (Math.sign(v) * (Math.abs(v) - .12)) / .88;
   const raw = {
-    pitch: (controlStyle === 'direct' ? key('s') - key('w') : key('w') - key('s')) + (controlStyle === 'direct' ? key('arrowdown') - key('arrowup') : key('arrowup') - key('arrowdown')) - dead(pad?.axes[1] ?? 0) - mouseAim.y,
+    pitch: (controlStyle === 'direct' ? key('s') - key('w') : key('w') - key('s')) + (controlStyle === 'direct' ? key('arrowdown') - key('arrowup') : key('arrowup') - key('arrowdown')) - dead(pad?.axes[1] ?? 0) - mouseAim.y - touchAim.y,
     yaw: key('q') - key('e') - dead(pad?.axes[2] ?? 0),
-    roll: key('a') - key('d') + key('arrowleft') - key('arrowright') - dead(pad?.axes[0] ?? 0) - mouseAim.x,
+    roll: key('a') - key('d') + key('arrowleft') - key('arrowright') - dead(pad?.axes[0] ?? 0) - mouseAim.x - touchAim.x,
   };
+  // Allow a short, shallow steering input without burying a wingtip in the water.
+  if(missions.active?.id==="tower-turn" && missions.status==="flying" && controlStyle!=="direct"){
+    raw.yaw+=raw.roll;
+    raw.roll=0;
+  }
   const manual = Math.abs(raw.pitch) + Math.abs(raw.yaw) + Math.abs(raw.roll) > .001;
   if (manual) { entry = false; assist = false; }
+  if (!assist && !entry) control.target = null;
   const localVertical = new T.Vector3(...state.p).normalize(),
     rightAxis = new T.Vector3(1, 0, 0).applyQuaternion(rotation),
     topAxis = new T.Vector3(0, 1, 0).applyQuaternion(rotation),
@@ -912,8 +988,18 @@ function stepPhysics(dt: number) {
   }
   // Low-level hold during missions: with the stick centred the jet holds the height it was released at, so a river
   // run at 8 m is flyable. Any pitch input takes over at once; the hold re-captures when the stick is centred again.
-  if (missions.active && missions.status !== 'failed' && controlStyle !== 'direct' && state.tele && state.tele.agl < 200 && !assist && !entry) {
-    if (Math.abs(raw.pitch) > .001) { holdAgl = null; holdI = 0; }
+  const riverHold = missions.active && !missions.active.preset && missions.status !== 'failed'
+    && controlStyle !== 'direct' && state.tele && state.tele.agl < 200 && !assist && !entry;
+  if (riverHold && state.tele) {
+    // Keep the mission's height controller, but don't roll into the water
+    // when making lateral corrections. Blend into rudder near the river.
+    if (smoothHandling && !gear && missions.active?.id !== "tower-turn") {
+      const nearWater = 1 - T.MathUtils.smoothstep(state.tele.agl, 5, 35);
+      const limit = .9 - .84 * nearWater;
+      stick.z = T.MathUtils.clamp((pilotInput.value.roll * limit - bank) * 1.65, -.5, .5);
+      stick.y = T.MathUtils.clamp(stick.y + pilotInput.value.roll * nearWater * .8, -1, 1);
+    }
+    if (Math.abs(raw.pitch) > .001) { holdAgl = null; holdI = 0; holdVs = state.tele.verticalSpeed; holdAcc = 0; }
     else {
       // Holds height above the datum, not above the ground: river LIDAR ripples by a metre and the jet should not chase it.
       const h = (len(state.p) - EARTH.radius) * 1000, vs = state.tele.verticalSpeed, error = (holdAgl ??= h) - h;
@@ -957,6 +1043,11 @@ function stepPhysics(dt: number) {
     flight.throttle = 0;
     if (state.tele.agl < 400) gear = true;
   }
+  const guidance = smoothHandling && controlStyle !== "direct" && state.tele && state.status === "flying"
+    && !gear && !assist && !entry && !flight.hover && !riverHold
+    ? smoothFlight(state.tele, pilotInput.value, bank, state.fuel > 0 ? flight.throttle * engineAcceleration(flight) : 0)
+    : undefined;
+  handlingWeight = guidance?.weight ?? 0;
   if (state.status !== "landed")
     control.update(
       rotation,
@@ -964,6 +1055,7 @@ function stepPhysics(dt: number) {
       dt,
       state.tele && !flight.hover
         ? {
+            guidance,
             alpha: state.tele.alpha,
             beta: state.tele.beta,
             qbar: state.tele.dynamicPressure,
@@ -982,12 +1074,15 @@ function stepPhysics(dt: number) {
     (len(state.p) - EARTH.radius) * 1000,
   );
   deliveredThrottle = state.fuel > 0 ? flight.throttle : 0;
-  advanceFlight(state, dt, rotation, flight, { surface, gear });
-  // Game mode: a modern fighter has thrust to spare, so a jet that is pulling through a loop or flying on its side or
-  // back is not allowed to fall below manoeuvring speed. Push along the nose, up to about 3 g, until it has 150 m/s again.
+  weather=weatherAt(sky,state.p,state.t,(len(state.p)-EARTH.radius)*1000,state.tele?.agl??0);
+  advanceFlight(state, dt, rotation, flight, { surface, gear, wind:weather.wind });
+  assistPush=0;
+  // Fade out the legacy arcade recovery boost in normal flight. A climb
+  // now costs speed unless the pilot actually increases thrust.
   if (controlStyle !== 'direct' && state.status === 'flying' && state.tele && !airbrake && state.tele.dynamicPressure > 100 && state.tele.agl > 30) {
     const nose = new T.Vector3(0, 0, -1).applyQuaternion(rotation), steep = Math.abs(nose.dot(localVertical)) > .45 || topAxis.dot(localVertical) < .35 || Math.abs(raw.pitch) > .5;
-    const push = steep ? Math.min(32, Math.max(0, 165 - state.tele.airspeed) * .6) * Math.max(.6, enginePower) : 0;
+    const push = steep ? (1 - handlingWeight) * Math.min(32, Math.max(0, 165 - state.tele.airspeed) * .6) * Math.max(.6, enginePower) : 0;
+    assistPush=push;
     if (push > 0) state.v = [state.v[0] + nose.x * push * dt / 1000, state.v[1] + nose.y * push * dt / 1000, state.v[2] + nose.z * push * dt / 1000];
   }
   if (sonic.update(state.tele?.mach ?? 0, (len(state.p) - EARTH.radius) * 1000,
@@ -999,23 +1094,30 @@ function stepPhysics(dt: number) {
   if (state.status === "landed") { assist = false; control.reset(); if (!onGround) { onGround = true; throttle = 0; } } else onGround = false;
   sync();
 }
+let warmingRoute=false;
+function ahead(seconds:number) {
+  const t = seconds * Math.min(12,effectiveRate);
+  return dirToLatLon(inertialToBody(state.p.map((v,i)=>v+state.v[i]*t) as V,state.t+t,EARTH.rotation));
+}
 function streamScenery(dt:number){
   streamClock += dt;
-  if (streamClock > 4 && (state.tele?.agl ?? 1e9) > 500) {
-    streamClock = 0;
-    const loc = dirToLatLon(inertialToBody(state.p, state.t, EARTH.rotation));
+  const speed=(state.tele?.groundSpeed ?? 0)*effectiveRate;
+  if (!warmingRoute && streamClock > (speed>500?1.5:4) && (state.tele?.agl ?? 1e9)<90000) {
+    streamClock = 0; warmingRoute=true;
+    const loc = ahead(Math.min(5,15000/Math.max(1,speed)));
     void (async () => {
       await surface.warm(loc.lat, loc.lon, 9);
       if ((state.tele?.agl ?? 1e9) < 12000){await surface.warm(loc.lat, loc.lon, 11);await surface.warmRegionalDetail(loc.lat,loc.lon);}
-    })();
+      if (scenery.group.visible && !scenery.settled) await surface.warmAlps();
+    })().finally(()=>{warmingRoute=false;});
     void imagery.warm(loc.lat, loc.lon);
   }
 }
 const flightMap=new FlightMap((lat,lon)=>{($('start-lat') as HTMLInputElement).value=lat.toFixed(5);($('start-lon') as HTMLInputElement).value=lon.toFixed(5);openPlanner();});
 function step(dt:number){
- if(paused||!ready||state.status==='impact')return;
- if(supercruise.active){effectiveRate=combat.engaged?1:Math.min(timeRate,20);const key=(k:string)=>keys.has(k)?1:0;supercruise.advance(state,rotation,dt*effectiveRate,surface,{pitch:key('w')-key('s')+key('arrowup')-key('arrowdown')-mouseAim.y,roll:key('a')-key('d')+key('arrowleft')-key('arrowright')-mouseAim.x,yaw:key('q')-key('e')},keys.has('control'));deliveredThrottle=.8;boostActive=true;gear=assist=entry=false;const loc=dirToLatLon(inertialToBody(state.p,state.t,EARTH.rotation));surface.advance(dt*effectiveRate,loc.lat,loc.lon,(len(state.p)-EARTH.radius)*1000);{const h=(len(state.p)-EARTH.radius)*1000;if(sonic.update(supercruise.speed/(h<11000?340-h*.0041:295),h,atmosphereDensity(h),state.t,dt*effectiveRate,(state.status as string)==='flying'))sonicBoom();}streamScenery(dt);return;}
- const manual=[...keys].some(k=>('wasdqeirfjkl'.includes(k)&&k.length===1)||['arrowup','arrowdown','arrowleft','arrowright'].includes(k))||mouseAim.active||[...(navigator.getGamepads?.()[0]?.axes??[])].some(x=>Math.abs(x)>.15);
+ if(paused||!ready||placing||state.status==='impact')return;
+ if(supercruise.active){effectiveRate=combat.engaged?1:Math.min(timeRate,20);const key=(k:string)=>keys.has(k)?1:0;supercruise.advance(state,rotation,dt*effectiveRate,surface,{pitch:key('w')-key('s')+key('arrowup')-key('arrowdown')-mouseAim.y-touchAim.y,roll:key('a')-key('d')+key('arrowleft')-key('arrowright')-mouseAim.x-touchAim.x,yaw:key('q')-key('e')},keys.has('control'));deliveredThrottle=.8;boostActive=true;gear=assist=entry=false;const loc=dirToLatLon(inertialToBody(state.p,state.t,EARTH.rotation));surface.advance(dt*effectiveRate,loc.lat,loc.lon,(len(state.p)-EARTH.radius)*1000);{const h=(len(state.p)-EARTH.radius)*1000;if(sonic.update(supercruise.speed/(h<11000?340-h*.0041:295),h,atmosphereDensity(h),state.t,dt*effectiveRate,(state.status as string)==='flying'))sonicBoom();}streamScenery(dt);return;}
+ const manual=[...keys].some(k=>('wasdqeirfjkl'.includes(k)&&k.length===1)||['arrowup','arrowdown','arrowleft','arrowright'].includes(k))||mouseAim.active||touchAim.lengthSq()>.0001||[...(navigator.getGamepads?.()[0]?.axes??[])].some(x=>Math.abs(x)>.15);
  if(tour?.completed)stopTour();
  if(tour&&!tour.completed){
   if(manual){stopTour(true);}
@@ -1029,6 +1131,7 @@ function step(dt:number){
  effectiveRate=freeFlightRate(combat.engaged?1:timeRate,altimetry?.clearance??state.tele?.agl??0,manual,assist||state.status==='landed');
  let left=dt*effectiveRate;while(left>1e-8&&!paused&&(state.status as string)!=='impact'){const h=Math.min((state.tele?.agl??0)>120000?.1:.02,left);stepPhysics(h);left-=h;}streamScenery(dt);
 }
+let lightsRequested=false;
 const cameraAbs = new T.Vector3();
 function draw(dt: number) {
   recenterBlend.value=T.MathUtils.smoothstep(performance.now()-recenterStarted,0,350);
@@ -1040,20 +1143,84 @@ function draw(dt: number) {
   clouds.rotation.y = state.t * 0.000004;
   const alt = (shipP.length() - EARTH.radius) * 1000;
   scenery.update(state.p, state.t);
+  if (scenery.group.visible && !scenery.settled) settleAlps();
   // The full London model holds every building at once (~0.8 GB in Safari); lite devices use the streamed building tiles instead.
-  if(!LITE)city.update(state.p, state.t, sliceMs(7));
-  const groundSpeed = state.status === 'flying' ? (state.tele?.airspeed ?? 0) : 0;
+  if(!LITE)city.update(state.p, state.t, sliceMs(4));
+  if(!missions.active && flightMap.gates.length)flightMap.gates=[];
+  const groundSpeed = state.status === 'flying' ? (state.tele?.groundSpeed ?? 0) : 0;
   detail.update(state.p, state.t, groundSpeed);
   if(patchReady&&detail.group.visible){const count=patchGeo.getAttribute('position')?.count??0;if(count)detail.correction.update(detail.anchorPoint,patchGeo,patchAnchor,Math.round(Math.sqrt(count))-1,terrainBlend.value,recenterBlend.value,surface.revision);}
   ships.update(state.p, state.t, city.near && alt < 8000);
   bridges.night = city.night.value; bridges.update(state.p, state.t);
   // Bridges: crash into them, or thread them. Checked between this frame's and last frame's positions.
+  if(missions.status==='flying' && !paused)runRecord.add(state.t,state.p,rotation);
   {const here=new T.Vector3(...inertialToBody(state.p,state.t,EARTH.rotation));
-   if(bridgePrev&&state.status==='flying'&&!paused&&alt<600){const events=bridges.check(bridgePrev,here);
-    const hit=events.find(e=>e.type==='hit');
-    if(hit){const speed=new T.Vector3(...state.v).sub(new T.Vector3(...atmosphereVelocity(state.p))).length()*1000;supercruise.stop();state.status='impact';state.body=`Hit ${hit.bridge.spec.name} at ${speed.toFixed(0)} m/s`;missions.fail(`hit ${hit.bridge.spec.name}`);}
-    else{const line=missions.events(events,state.t);if(line){$('bridge-flash').textContent=line;bridgeFlash=2.4;}}}
-   bridgePrev=state.status==='flying'?here:null;}
+   const bodyUp=up.clone().applyQuaternion(rotation.clone().invert());
+   const bank=Math.atan2(bodyUp.x,bodyUp.y);
+   if(state.status==='flying' && !paused){
+     const running=missions.status==='flying';
+     const events=bridgePrev && alt<600 ? bridges.check(bridgePrev,here,bank):[];
+     const hit=events.find(e=>e.type==='hit');
+     if(hit){
+       const speed=new T.Vector3(...state.v).sub(new T.Vector3(...atmosphereVelocity(state.p))).length()*1000;
+       supercruise.stop();state.status='impact';state.body=`Hit ${hit.bridge.spec.name} at ${speed.toFixed(0)} m/s`;
+       missions.fail(`hit ${hit.bridge.spec.name}`);
+     }else{
+       let line=missions.events(events,state.t);
+       if(missions.waypoint){
+         const loc=dirToLatLon(vec(here));
+         line=missions.visit(loc.lat,loc.lon,alt,state.t);
+       }else if(bridgePrev && missions.active && missions.status==='flying'){
+         const target=bridges.list.find(b=>b.spec.id===missions.active!.gates[missions.next]);
+         if(target?.group){
+           const p=bridges.local(target,here), prev=bridges.local(target,bridgePrev);
+           if(p.z*prev.z<=0 && p.z!==prev.z && Math.abs(p.x)<target.length)
+             missions.fail('Missed '+target.spec.name);
+         }
+       }
+       if(running && missions.active && missions.status==='done'){
+         runRecord.add(state.t,state.p,rotation,true);
+         if(missions.newBest || (!previousRun.points.length && missions.finished<=(missions.bestFor(missions.active.id)??0)+.05))
+           runRecord.save(missions.key(missions.active.id));
+         refreshCareer();
+       }
+       if(line){$('bridge-flash').textContent=line;bridgeFlash=2.4;}
+     }
+   }
+   bridgePrev=state.status==='flying'?here:null;
+   if(missions.active && state.status==='impact')missions.fail(state.body||'Impact');
+   if(missions.active && (missions.status==='flying'||missions.status==='done') && !missions.active.preset &&
+      state.status==='flying' && state.tele && altimetry.clearance<30){
+     const id=missions.active.gates[Math.min(missions.next,missions.active.gates.length-1)];
+     const velocity=new T.Vector3(...inertialToBody(state.tele.groundVelocity??state.tele.airVelocity,state.t,EARTH.rotation)).multiplyScalar(1000);
+     const forecast=missions.status==='flying'&&!flyovers.has(id)?bridges.approach(id,here,velocity,bank):null;
+     const height=altimetry.clearance;
+     const stable=height>1 && state.tele.verticalSpeed>-.6 && Math.abs(bank)<.15 && altimetry.aheadClearance>.6;
+     if(missions.status==='flying' && flyovers.has(id) && stable){
+       altimetry.level='caution';altimetry.message='CLIMB · Fly through the gate above the deck';
+     }else if(forecast && forecast.seconds>=0 && forecast.gap<1){
+       altimetry.level='critical';altimetry.message='PIER AHEAD · '+(forecast.rightError>0?'Turn left':'Turn right')+' · '+Math.round(Math.abs(forecast.rightError))+' m off centre';
+     }else if(forecast && forecast.seconds>=0 && forecast.top<.4){
+       altimetry.level='critical';altimetry.message='DECK AHEAD · '+(Math.abs(bank)>.09?'Level wings':'Lower nose');
+     }else if(forecast && forecast.bottom<.6){
+       altimetry.level='critical';altimetry.message='WATER AHEAD · '+(Math.abs(bank)>.09?'Level wings':'Raise nose');
+     }else if(stable && (forecast || overWater)){
+       altimetry.level='caution';
+       altimetry.message='LOW PASS · Water '+height.toFixed(1)+' m'+(forecast?' · Deck '+forecast.top.toFixed(1)+' m':'');
+     }
+   }
+  }
+  ghost.visible=false;
+  if(missions.active && missions.status==='flying' && input('ghost').checked){
+    const pose=previousRun.pose(state.t,state.t,state.p);
+    if(pose && pose.position.length()>.025){
+      ghost.position.copy(pose.position);ghost.quaternion.copy(pose.rotation);ghost.visible=true;
+    }
+  }
+  $('run-actions').hidden=!missions.active || missions.status==='flying';
+  $('review-run').hidden=missions.status!=='done'||runRecord.points.length<2;
+  $('next-run').hidden=missions.status!=='done'||!courseAfter(missions.active?.id);
+  if(replayAt>=0 && !missions.active)stopReplay();
   bridgeFlash=Math.max(0,bridgeFlash-dt);($('bridge-flash') as HTMLElement).hidden=bridgeFlash<=0;
   {const panel=$('mission-panel') as HTMLElement,text=opsHud()||missions.hud(state.t);panel.hidden=!text;if(text)panel.textContent=text;panel.dataset.status=ops.id?ops.status:missions.status;panel.classList.toggle('quiet',!!ops.id&&ops.status==='flying'&&performance.now()-opsSince>8000);}
   {const loc=dirToLatLon(inertialToBody(state.p,state.t,EARTH.rotation));groundOverlay.update(loc.lat,loc.lon,detail.overlayTiles(),detail.revision,performance.now()/1000,alt<14000);groundOverlay.uniforms.overlayNight.value=city.night.value;}
@@ -1061,7 +1228,9 @@ function draw(dt: number) {
   const satLoc=dirToLatLon(inertialToBody(state.p,state.t,EARTH.rotation));
   wideImagery.fixedZoom=alt<20000?11:alt<150000?9:7;
   if(alt<2000000)void wideImagery.warm(satLoc.lat,satLoc.lon,alt,0);
-  if(alt<550000)void satellite.warm(satLoc.lat,satLoc.lon,alt,groundSpeed);
+  const travelSpeed=groundSpeed*effectiveRate;
+  const leading=paused||alt>80000?satLoc:ahead(Math.min(2,9000/Math.max(1,travelSpeed)));
+  if(alt<550000)void satellite.warm(leading.lat,leading.lon,alt,travelSpeed);
   {const agl=state.tele?.agl??alt,speed=groundSpeed;nearImagery.fixedZoom=agl<450?17:16;if(agl<1800&&speed<300&&!supercruise.active)void nearImagery.warm(satLoc.lat,satLoc.lon,agl,speed);}
   if(earthMaterial.userData.shader)updateSatelliteUniforms(earthMaterial.userData.shader.uniforms,satellite);
   if(terrainMaterial.userData.shader)updateSatelliteUniforms(terrainMaterial.userData.shader.uniforms,satellite);
@@ -1088,11 +1257,17 @@ function draw(dt: number) {
       )
       .sub(shipP);
   }
+  if(director && state.t>=nextCut && !paused && state.status==='flying'){
+    const sequence:View[]=entry?['wing','nose','chase']:['chase','wing','close','flyby','nose'];
+    autoCut=true;setView(sequence[(sequence.indexOf(cameraView)+1)%sequence.length]);autoCut=false;
+    nextCut=state.t+6;
+  }
   if (!cameraSet) {
     chaseRotation.copy(rotation);
     cameraSet = true;
   }
-  chaseRotation.slerp(rotation, 1 - Math.exp(-dt * 4));
+  const load=Math.min(5,Math.abs((state.tele?.gLoad??1)-1));
+  chaseRotation.slerp(rotation, 1 - Math.exp(-dt * (motionEffects?4-.28*load:12)));
   const cameraRotation = cameraMode === "chase" ? chaseRotation : rotation;
   const fwd = new T.Vector3(0, 0, -1).applyQuaternion(cameraRotation),
     right = new T.Vector3(1, 0, 0).applyQuaternion(cameraRotation),
@@ -1138,19 +1313,27 @@ function draw(dt: number) {
       camera.position.copy(flybyPoint).sub(here);camera.lookAt(new T.Vector3());
     }
   } else {
-    const offset = fwd
+    // A high angle of attack on entry should not point the camera into empty space.
+    const high=T.MathUtils.smoothstep(alt,18000,150000);
+    const direction=fwd.clone();
+    if(entry && state.tele?.groundVelocity && alt>5000){
+      const path=new T.Vector3(...state.tele.groundVelocity).normalize();
+      direction.lerp(path,T.MathUtils.smoothstep(alt,5000,35000)).normalize();
+    }
+    const liftAxis=entry?up:top;
+    const offset = direction
       .clone()
       .multiplyScalar(controlStyle === "direct" ? -.145 : -.10 - Math.min(.035, (state.tele?.airspeed ?? 0) * .00008))
       .addScaledVector(
-        top,
-        T.MathUtils.lerp(0.04, 0.135, T.MathUtils.clamp(alt / 600000, 0, 1)),
+        liftAxis,
+        .04 + .052*high + (motionEffects?.0015*load:0),
       )
       .applyAxisAngle(up, yaw);
     offset.applyAxisAngle(right, orbitPitch * 0.22).multiplyScalar(zoom);
     camera.position.copy(offset);
     // Keep the chase horizon level; aircraft bank remains visible against it.
     camera.up.copy(up);
-    camera.lookAt(fwd.clone().multiplyScalar(.35).addScaledVector(top,.018));
+    camera.lookAt(direction.multiplyScalar(.35).addScaledVector(liftAxis,.018-.115*high));
     ship.visible = true;
     marker.visible = false;
   }
@@ -1165,9 +1348,27 @@ function draw(dt: number) {
   if (motionEffects && cameraMode !== 'planet' && controlStyle !== 'direct' && !paused && state.status === 'flying') {
     fx.shake*=Math.exp(-dt*4);
     // A gentle, low-frequency nudge: transonic buffet and weapon hits only. Fast jitter read as the world shaking.
-    const shake = cues.buffet * .35 + fx.shake * 3, t = state.t;
+    const shake = cues.buffet * .35 + fx.shake * 3 + weather.buffet*5 + load*.22, t = state.t;
     camera.position.addScaledVector(right, (Math.sin(t * 9.1) + .5 * Math.sin(t * 15.7)) * .00004 * shake)
       .addScaledVector(top, (Math.sin(t * 7.3) + .5 * Math.sin(t * 13.1)) * .00003 * shake);
+  }
+  ship.position.set(0,0,0);
+  if(replayAt>=0){
+    replayAt+=dt*.65;
+    const pose=runRecord.pose(Math.min(replayAt,replayEnd),state.t,state.p);
+    const end=runRecord.pose(replayEnd,state.t,state.p);
+    if(!pose || !end || replayAt>replayEnd+.6)stopReplay();
+    else{
+      ship.position.copy(pose.position);ship.quaternion.copy(pose.rotation);ship.visible=true;
+      const forward=new T.Vector3(0,0,-1).applyQuaternion(end.rotation);
+      const side=forward.clone().cross(up).normalize();
+      camera.position.copy(end.position).addScaledVector(side,.043).addScaledVector(forward,-.061).addScaledVector(up,.008);
+      if(missions.active?.preset){
+        const f=new T.Vector3(0,0,-1).applyQuaternion(pose.rotation);
+        camera.position.copy(ship.position).addScaledVector(f,-.095).addScaledVector(side,.06).addScaledVector(up,.019);
+      }
+      camera.up.copy(up);camera.lookAt(ship.position);
+    }
   }
   if (cameraMode !== "planet") {
     const abs = camera.position.clone().add(shipP),
@@ -1220,11 +1421,20 @@ function draw(dt: number) {
     .sub(shipP);
   cameraAbs.copy(camera.position).add(shipP);
   stars.position.copy(camera.position);
+  weather=weatherAt(sky,state.p,state.t,alt,state.tele?.agl??alt);
   const appearance = airAppearance(alt, up.dot(lightDir));
-  {const m=stars.material as T.ShaderMaterial,visible=appearance.stars/.65*T.MathUtils.clamp((fx.exposure-1.15)/1.1+T.MathUtils.smoothstep(alt,40000,120000)*.55,0,1);m.uniforms.opacity.value=visible;m.uniforms.pixelRatio.value=renderer.getPixelRatio();m.uniforms.time.value=state.t;m.uniforms.twinkle.value=Math.min(1,atmosphereDensity(alt)/.4);(milkyWay.material as T.ShaderMaterial).uniforms.opacity.value=visible*T.MathUtils.clamp((fx.exposure-1.2)/1.1+T.MathUtils.smoothstep(alt,80000,200000)*.5,0,1);milkyWay.position.copy(camera.position);}
+  if (!lightsRequested && (up.dot(lightDir)<.27 || alt>50000 || tour)) {
+    lightsRequested=true;
+    void loadNightLights(LITE?3:4).then(texture=>{
+      if(texture){nightUniforms.nightMap.value=texture;nightUniforms.nightReady.value=1;}
+    }).catch(()=>{});
+  }
+  {const m=stars.material as T.ShaderMaterial,visible=appearance.stars/.65*T.MathUtils.clamp((fx.exposure-1.35)/.9+T.MathUtils.smoothstep(alt,40000,120000)*.55,0,1);m.uniforms.opacity.value=visible;orbitTraffic.glow=Math.max(visible,T.MathUtils.smoothstep(alt,30000,90000));m.uniforms.pixelRatio.value=renderer.getPixelRatio();m.uniforms.time.value=state.t;m.uniforms.twinkle.value=Math.min(1,atmosphereDensity(alt)/.4);(milkyWay.material as T.ShaderMaterial).uniforms.opacity.value=visible*T.MathUtils.clamp((fx.exposure-1.2)/1.1+T.MathUtils.smoothstep(alt,80000,200000)*.5,0,1);milkyWay.position.copy(camera.position);}
   groundHaze.setRGB(...appearance.haze);
   scenery.waterSky.value.setRGB(appearance.haze[0] * 1.375, appearance.haze[1] * (10 / 7), appearance.haze[2] * 1.25);
-  groundHazeDensity = appearance.hazeDensity;
+  groundHazeDensity = appearance.hazeDensity*(1+weather.rain*4);
+  terrainSun.intensity=3.2*(1-.76*weather.rain);
+  groundHaze.lerp(new T.Color(.21,.26,.31),weather.rain*T.MathUtils.smoothstep(up.dot(lightDir),-.05,.2));
   terrainAmbient.intensity = appearance.skyLight;
   {const camBody=new T.Vector3(...inertialToBody(cameraAbs.toArray() as V,state.t,EARTH.rotation));water.update(camBody,(cameraAbs.length()-EARTH.radius)*1000,shipP.toArray() as V,state.t);
    // Jet wash: is there water under us (checked ten times a second), how high is it, how hard are we hitting it?
@@ -1232,7 +1442,7 @@ function draw(dt: number) {
    if(Math.abs(state.t-overWaterAt)>.1){overWaterAt=state.t;overWater=state.status==='flying'&&(!!scenery.index.at(sl.lat,sl.lon,'water')||groundOverlay.isWater(sl.lat,sl.lon)||isOcean());}
    const waterLevel=water.active?water.level:surface.height(sl.lat,sl.lon),groundV=new T.Vector3(...inertialToBody(add(state.v,mul(atmosphereVelocity(state.p),-1)),state.t,EARTH.rotation)).multiplyScalar(1000);
    const day=T.MathUtils.smoothstep(up.dot(lightDir),-.02,.12);
-   wash.update({body:shipBody,velocity:groundV,water:waterLevel,over:overWater,throttle:enginePower,time:state.t,dt:paused?0:dt},shipP.toArray() as V,{color:terrainSun.color.clone().multiplyScalar(terrainSun.intensity*day*.45),ambient:groundHaze.clone().multiplyScalar(.6+1.4*appearance.skyLight),haze:groundHaze,hazeK:0});
+   wash.update({body:shipBody,velocity:groundV,wind:new T.Vector3(...inertialToBody(weather.wind,state.t,EARTH.rotation)).multiplyScalar(1000),water:waterLevel,over:overWater,throttle:enginePower,time:state.t,dt:paused?0:dt},shipP.toArray() as V,{color:terrainSun.color.clone().multiplyScalar(terrainSun.intensity*day*.45),ambient:groundHaze.clone().multiplyScalar(.6+1.4*appearance.skyLight),haze:groundHaze,hazeK:0});
    water.wash(sl.lat,sl.lon,wash.intensity,(shipBody.length()-EARTH.radius)*1000-waterLevel-1.5,state.t);
    planeWater.value=water.active?1:0;
    water.light(lightDir,terrainSun.color.clone().multiplyScalar(terrainSun.intensity),T.MathUtils.smoothstep(up.dot(lightDir),-.02,.12),groundHaze,groundHazeDensity,appearance.skyLight);}
@@ -1254,6 +1464,7 @@ function draw(dt: number) {
   u.inverseProjection.value.copy(camera.projectionMatrixInverse);
   u.cameraRotation.value.copy(camera.matrixWorld);
   u.sunDirection.value.copy(lightDir);
+  u.covered.value=patch.visible&&alt<20000&&cameraMode!=="planet"?1:0;u.steps.value=alt<30000?28:48;
   seaNear.value=1-T.MathUtils.smoothstep(alt,20000,140000);
   u.gain.value=T.MathUtils.lerp(1.25,.72,T.MathUtils.smoothstep(alt,25000,220000));
   if (!new URLSearchParams(location.search).has("raw"))
@@ -1261,10 +1472,23 @@ function draw(dt: number) {
   terrainSun.position.copy(lightDir).multiplyScalar(10000);
   // Local terrain owns its depth, including mapped surfaces below the globe's sea-level shell.
   // The river surface draws after the whole local scene against its depth, so only what stands above the water hides it.
-  if (patch.visible){water.reflect(renderer,camera,[terrainScene,shipScene],TIERS[tier].reflect,[...detail.treeMeshes,surfaceTraffic.group]);renderer.clearDepth();renderer.render(terrainScene, camera);if(water.active||wash.mesh.visible)renderer.render(waterScene,camera);}
+  if(replayAt>=0)wash.mesh.visible=false;
+  if(patch.visible){
+    if(water.active){
+      water.deckShadows(bridges.list);
+      water.reflect(renderer,camera,[terrainScene,shipScene],TIERS[tier].reflect,
+        [detail.group,...city.omitFromMirror,surfaceTraffic.group,trafficView.group,orbitTraffic.group,
+          trails.group,flightEffects.group,ghost]);
+    }
+    renderer.clearDepth();
+    renderer.render(terrainScene,camera);
+    sunShade.render({camera,ship:shipP,sun:lightDir,spin:state.t/EARTH.rotation*Math.PI*2,forward:camera.getWorldDirection(new T.Vector3()),height:(state.tele?.agl??alt)/1000,
+      hazeK:.012*groundHazeDensity,sunlight:1-.9*weather.rain,now:performance.now()/1000},tier,[city.group,bridges.group,scenery.group],[detail.group]);
+    if(water.active||wash.mesh.visible)renderer.render(waterScene,camera);
+  }
   // The blast pass needs the terrain's depth to char the ground and hide the cloud behind hills, so keep it while a blast is in range.
   if(!postFrame.nuke)renderer.clearDepth();
-  ship.quaternion.copy(rotation);
+  if(replayAt<0)ship.quaternion.copy(rotation);
   shipSky.intensity = appearance.shipSky;
   const hovering = keys.has("r") || assist;
   ship.userData.update({
@@ -1290,15 +1514,17 @@ function draw(dt: number) {
   const trafficUTC=celestialDate.getTime();
   airTraffic.update(trafficUTC/1000,state.t,body=>body.distanceTo(new T.Vector3(...inertialToBody(state.p,state.t,EARTH.rotation)))<20?surface.radiusM(body.toArray() as V)/1000:body.length()-.004);
   trafficView.draw(shipP);orbitTraffic.update(trafficUTC,state.t,shipP);combat.external=[...orbitTraffic.targets,...sams.targets,...surfaceTraffic.targets,...fleets.targets,...raid.targets,...hunt.targets];
+  if(patrol){
   runWarfare(paused?0:worldDt,shipP,alt);
   {const shipBody=new T.Vector3(...inertialToBody(state.p,state.t,EARTH.rotation));sams.update(paused?0:worldDt,state.t,shipP,shipBody,alt,state.tele?.agl??alt,state.status==='flying',combat);}
   if(!combat.active&&!combat.completed&&state.status!=='impact')combat.startPatrol(shipP,rotation,new T.Vector3(...state.v));
   combat.allowEngage=state.status==='flying'&&alt<50000;
   feelNuke(worldDt,shipP);
   if(!paused&&state.status!=='impact')combat.advance(worldDt,shipP,rotation,new T.Vector3(...state.v),weaponAim,state.status==='flying'&&(gunHeld||keys.has('z')),state.status==='flying'&&(missileHeld||keys.has('x')));
-  if(slowUi)radarContacts=[...surfaceTraffic.contacts,...fleets.contacts,...raid.contacts,...allied.contacts,...hunt.radar(state.t),...combat.targets.map(d=>({id:'enemy-'+d.id,name:d.model?AIRCRAFT[d.model].name:'HOSTILE',kind:'hostile' as const,p:d.p,v:d.v,detail:(d.model?LOADOUTS[d.model]?.name:'Patrol')+' · '+(d.ai?.mode??'patrol'),targetId:d.id})),...sams.targets.map(d=>({id:'sam-'+d.id,name:'SAM BATTERY',kind:'ground' as const,p:d.p,v:d.v,detail:`Surface-to-air · ${SAM.detect} km radar · ${SAM.ceiling} km ceiling`,targetId:d.id})),...airTraffic.flights.map(f=>({id:f.id,name:f.id+' · '+AIRLINERS[f.type].name,kind:'civil' as const,p:f.p,v:f.v,detail:f.route+' · '+f.phase+' · '+Math.round(f.speed*3600)+' km/h'})),...orbitTraffic.contacts];
+  }
+  if(slowUi)radarContacts=[...surfaceTraffic.contacts,...(patrol?[...fleets.contacts,...raid.contacts,...allied.contacts,...hunt.radar(state.t)]:[]),...combat.targets.map(d=>({id:'enemy-'+d.id,name:d.model?AIRCRAFT[d.model].name:'HOSTILE',kind:'hostile' as const,p:d.p,v:d.v,detail:(d.model?LOADOUTS[d.model]?.name:'Patrol')+' · '+(d.ai?.mode??'patrol'),targetId:d.id})),...(patrol?sams.targets:[]).map(d=>({id:'sam-'+d.id,name:'SAM BATTERY',kind:'ground' as const,p:d.p,v:d.v,detail:`Surface-to-air · ${SAM.detect} km radar · ${SAM.ceiling} km ceiling`,targetId:d.id})),...airTraffic.flights.map(f=>({id:f.id,name:f.id+' · '+AIRLINERS[f.type].name,kind:'civil' as const,p:f.p,v:f.v,detail:f.route+' · '+f.phase+' · '+Math.round(f.speed*3600)+' km/h'})),...orbitTraffic.contacts];
   const contacts=radarContacts;
-  const threats=combat.threats();threats.locks.push(...sams.locks(),...fleets.locks());
+  const threats=combat.threats();if(patrol)threats.locks.push(...sams.locks(),...fleets.locks());
   // The radar scope, moving map and numeric readouts repaint ten times a second; redrawing them every frame cost more than it showed.
   if(slowUi)radar.draw(contacts,shipP,trueHeading(rotation,up),state.t,trafficUTC,threats);
   rwr.update(threats,shipP,new T.Vector3(...state.v),trueHeading(rotation,up),performance.now()/1000,paused||state.status!=='flying'||!audio.enabled);
@@ -1306,25 +1532,29 @@ function draw(dt: number) {
   if(tracked&&lineOfSight(shipP,tracked.p)){const relative=tracked.p.clone().sub(shipP),view=relative.clone().applyMatrix4(camera.matrixWorldInverse),pos=relative.project(camera);if(view.z<0&&Math.abs(pos.x)<.88&&Math.abs(pos.y)<.8){orbitalLabel.hidden=false;orbitalLabel.style.left=((pos.x*.5+.5)*innerWidth)+'px';orbitalLabel.style.top=((-pos.y*.5+.5)*innerHeight-18)+'px';orbitalLabel.textContent=tracked.name+'\n'+tracked.p.distanceTo(shipP).toFixed(2)+' km · '+tracked.detail;}}
 
   if(combat.active&&!combat.persistent&&combat.lock===null&&!combat.completed&&(fx.lockClock+=dt)>.35){fx.lockClock=0;combat.select(shipP,weaponAim);}
-  detail.drawLabels(camera,state.p,state.t,!document.body.classList.contains('clean')&&!combat.engaged&&state.status!=='impact'&&cameraMode!=='planet');
+  detail.drawLabels(camera,state.p,state.t,input('places').checked&&!missions.active&&!document.body.classList.contains('clean')&&!combat.engaged&&state.status!=='impact'&&cameraMode!=='planet');
   combatView.daylight=T.MathUtils.smoothstep(shipP.clone().normalize().dot(lightDir),-.1,.2);
   combatView.draw(camera,shipP,rotation,weaponAim,state.t,cameraMode!=='planet',new T.Vector3(...state.v));
   {const flying=state.status==='flying'&&cameraMode!=='planet',air=Math.min(1,atmosphereDensity(alt)/.45),day=T.MathUtils.smoothstep(up.dot(lightDir),-.1,.15);
    trails.update(state.t,shipP,rotation,camera.position,{tips:flying?Math.min(1,Math.max(0,((state.tele?.gLoad??1)-2.4)/3)*air+cues.transonic*.7):0,contrail:flying&&alt>7500&&alt<15500&&deliveredThrottle>.12&&!supercruise.active?.8:0,energy:flying&&supercruise.active?Math.min(1,.35+supercruise.speed/8000):flying&&torch&&deliveredThrottle>.3?.55:0},new T.Color(1,1,1).multiplyScalar(.12+.95*day),new T.Color(.45,1.3,3.2).multiplyScalar(supercruise.active?1.6:1));}
+  const trailsShown=trails.group.visible, effectsShown=flightEffects.group.visible;
+  if(replayAt>=0)trails.group.visible=flightEffects.group.visible=false;
   renderer.render(shipScene, camera);
+  trails.group.visible=trailsShown;flightEffects.group.visible=effectsShown;
   perf.mark('scene');
   finishFrame(dt,alt,up,cues);
-  instruments.draw(camera, rotation, state.tele, cameraMode, alt >= KARMAN_LINE ? len(state.v) : undefined,altimetry,{altitude:alt,throttle:boostActive?deliveredThrottle:throttle,boost:boostActive,airbrake:airbrake>0.05,fuel:state.fuel,damage:(state.structuralDamage??0)*100,gear,touch:TOUCH_UI.matches});
+  const hereLocation=dirToLatLon(inertialToBody(state.p,state.t,EARTH.rotation));
+  instruments.draw(camera, rotation, state.tele, cameraMode, alt >= KARMAN_LINE ? len(state.v) : undefined,altimetry,{altitude:alt,throttle:boostActive?deliveredThrottle:throttle,boost:boostActive,airbrake:airbrake>0.05,fuel:state.fuel,damage:(state.structuralDamage??0)*100,gear,touch:TOUCH_UI.matches,gate:flightMap.gates[0],location:hereLocation});
   audio.update(
     deliveredThrottle,
     state.tele?.airspeed ?? 0,
     atmosphereDensity(alt),
     paused || state.status === "impact",
-    hovering,
+    hovering, weather.rain, weather.buffet, load,
   );
   if(!paused&&state.status==='flying'&&altimetry.level==='critical')audio.terrainCue();
   flightMap.satellite=satellite;flightMap.wideImagery=wideImagery;
-  const here = dirToLatLon(inertialToBody(state.p, state.t, EARTH.rotation));
+  const here=hereLocation;
   $("terrain-status").textContent = terrainBuilder.error
     ? "Terrain mesh unavailable · reload to retry"
     : surface.describe(here.lat, here.lon) + (surface.detailHeld ? " · update held near ground" : surface.previous ? surface.transitionReady ? " · refining surface" : " · preparing transition" : "");
@@ -1334,20 +1564,21 @@ function draw(dt: number) {
       : "Detailed regional scenery unavailable here";
   $("sound").classList.toggle("on", audio.enabled);$("sound").querySelector(".sound-icon")!.textContent=audio.enabled?"🔊":"🔇";$("sound").setAttribute("aria-label",audio.enabled?"Sound on":"Sound off");
   if(slowUi)updateUI(alt);
+  if(!frameInterval || paused)return;
   frames++;
-  frameTime += dt;
+  frameTime += frameInterval;
   if (frameTime > 1) {
     $("fps").textContent = `${Math.round(frames / frameTime)} FPS`;
     // Adaptive resolution aims for a steady 55-60 fps: shed pixels after two slow seconds, win them back after
     // four fast ones. The gap between the thresholds stops it hunting up and down.
     {const rate=frames/frameTime,ratio=renderer.getPixelRatio(),live=!paused&&!document.hidden,band=TIERS[tier],ceiling=Math.min(devicePixelRatio,band.max);
      // Resizing the canvas clears it, so the change waits for the start of the next frame; doing it here left a dark frame on screen.
-     // The first 12 seconds of a flight are spent loading scenery, so the frame rate then says nothing about the hardware.
-     const apply=(next:number)=>{pendingRatio=next;fx.slow=fx.quality=0;};fx.settle=live?fx.settle+1:fx.settle;if(fx.settle<12){fx.slow=fx.quality=0;}
-     fx.slow=rate<48&&live&&fx.settle>=12?fx.slow+1:0;
-     if(fx.slow>=2){if(ratio>band.min+.01)apply(Math.max(band.min,ratio-.15));else if(tier>0){tier--;post.setTier(tier);saveTier();apply(Math.min(ratio,TIERS[tier].max));}}
-     fx.quality=rate>57&&live&&fx.settle>=12?fx.quality+1:0;
-     if(fx.quality>=4){if(ratio<ceiling-.01)apply(Math.min(ceiling,ratio+.1));else if(tier<2&&fx.quality>=8){tier++;post.setTier(tier);saveTier();apply(Math.max(ratio,TIERS[tier].min));}}}
+     // The first five seconds of a flight are spent loading scenery, so the frame rate then says nothing about the hardware.
+     const apply=(next:number)=>{pendingRatio=next;fx.slow=fx.quality=0;};fx.settle=live?fx.settle+1:fx.settle;if(fx.settle<5){fx.slow=fx.quality=0;}
+     fx.slow=rate<52&&live&&fx.settle>=5?fx.slow+1:0;
+     if(fx.slow>=2){if(ratio>Math.min(ceiling,band.min)+.01)apply(Math.max(Math.min(ceiling,band.min),ratio-.15));else if(tier>0){tier--;post.setTier(tier);saveTier();apply(Math.min(ratio,TIERS[tier].max));}}
+     fx.quality=rate>57&&live&&fx.settle>=5?fx.quality+1:0;
+     if(fx.quality>=4){if(ratio<ceiling-.01)apply(Math.min(ceiling,ratio+.1));else if(tier<2&&fx.quality>=8){tier++;post.setTier(tier);saveTier();apply(Math.min(devicePixelRatio,Math.max(ratio,TIERS[tier].min)));}}}
     frames = 0;
     frameTime = 0;
   }
@@ -1361,6 +1592,8 @@ function finishFrame(dt:number,alt:number,up:T.Vector3,cues:{flow:number;transon
   postFrame.sunLight.setRGB(T.MathUtils.lerp(1,1,high),T.MathUtils.lerp(.42,.95,high),T.MathUtils.lerp(.16,.88,high)).multiplyScalar(2.15*day);
   postFrame.skyLight.setRGB(.004+.3*day,.006+(.2+.2*high)*day,.013+(.3+.28*high)*day);
   postFrame.hazeColor.copy(groundHaze);postFrame.hazeK=.012*groundHazeDensity;
+  post.rain=weather.rain;
+  post.coverage=weather.coverage;
   postFrame.cloudFade=cameraMode==='planet'?0:1-T.MathUtils.smoothstep(alt,30000,52000);
   fx.shellClock+=dt;
   if(fx.shellClock>.5&&alt<60000){fx.shellClock=0;const loc=dirToLatLon(eyeBody.toArray() as V);let top=0;for(let y=-3;y<=3;y++)for(let x=-3;x<=3;x++)top=Math.max(top,surface.coarse(T.MathUtils.clamp(loc.lat+y,-89.9,89.9),loc.lon+x/Math.max(.2,Math.cos(loc.lat*Math.PI/180))));fx.shellTop=5.1+top/1000*1.02;}
@@ -1376,7 +1609,9 @@ function finishFrame(dt:number,alt:number,up:T.Vector3,cues:{flow:number;transon
   const edge=Math.max(Math.abs(sunView.x),Math.abs(sunView.y));
   postFrame.sunScreen.set(sunView.x*.5+.5,sunView.y*.5+.5,behind||blocked?0:(1-T.MathUtils.smoothstep(edge,.85,1.25))*T.MathUtils.smoothstep(elevation,-.05,.12));
   city.night.value=1-T.MathUtils.smoothstep(up.dot(lightDir),-.12,.1);city.hazeColor.value.copy(postFrame.hazeColor);city.hazeK.value=postFrame.hazeK;city.sky.value.copy(postFrame.skyLight);
-  fx.flash*=Math.exp(-dt*5);postFrame.flash=fx.flash+nukeFlash;postFrame.nuke=nuke.frame(state.t,cameraAbs);postFrame.damage=Math.min(1,(state.structuralDamage??0)*1.2+Math.max(0,(state.heat??0)-60)/80+(combat.active?combat.hurt*.55+Math.max(0,.6-combat.health/100)*.5:0));
+  // Brief distant sheet lightning, restricted to a low, single pulse with motion enabled.
+  const sheet=sky==='storm'&&motionEffects?Math.exp(-((state.t%17-8)**2)/.016)*weather.rain*.22:0;
+  fx.flash*=Math.exp(-dt*5);postFrame.flash=fx.flash+nukeFlash+sheet;postFrame.nuke=nuke.frame(state.t,cameraAbs);postFrame.damage=Math.min(1,(state.structuralDamage??0)*1.2+Math.max(0,(state.heat??0)-60)/80+(combat.active?combat.hurt*.55+Math.max(0,.6-combat.health/100)*.5:0));
   perf.mark('interface');
   post.finish(postFrame);
   perf.mark('post');
@@ -1415,7 +1650,23 @@ function updateUI(alt: number) {
     if(activeCrest)$('summit-flight').textContent+=` ${crestApproach?'Target: modeled crest':'Nearby modeled crest'} ${activeCrest.elevation.toFixed(0)} m · ${activeCrest.offsetMetres.toFixed(0)} m from reference. Surveyed summit position unresolved.`;
   }
   const heading=trueHeading(rotation,new T.Vector3(...state.p).normalize());
+  const run=missions.active;
+  if(run && missions.status==='flying'){
+    flightMap.gates=run.waypoints?.slice(missions.next,missions.next+2)??run.gates.slice(missions.next,missions.next+2).flatMap(id=>{
+      const b=bridges.list.find(x=>x.spec.id===id);
+      if(!b)return [];
+      const gate=b.openings.find(o=>o.index===b.spec.main);
+      return [dirToLatLon(b.centre.clone().multiplyScalar(EARTH.radius).addScaledVector(b.X,gate?(gate.x0+gate.x1)/2000:0).toArray() as V)];
+    });
+    if(!flightMap.manualZoom && flightMap.following && run.preset!=="entry"){
+      const reach=flightMap.gates.reduce((d,g)=>Math.max(d,Math.abs(g.lon-loc.lon)*2.5,Math.abs(g.lat-loc.lat)*6),.047);
+      flightMap.span+=.3*(Math.min(.32,reach)-flightMap.span);
+    }
+  }else flightMap.gates=[];
   flightMap.update(loc.lat,loc.lon,heading,state.t,scenery.features,imagery);
+  const status=[sky==='calm'?'':sky.toUpperCase()+' · '+Math.round(weather.speed)+' m/s',assistPush>1?'ENERGY ASSIST':'',director?'DIRECTOR':''].filter(Boolean);
+  $('flight-info').textContent=status.join('  /  ');
+  $('flight-info').hidden=!status.length;
   const date=new Date(epoch.getTime()+state.t*1000+solarOffset*3600000),solar=solarPosition(date,loc.lat,loc.lon);
   $('solar-readout').textContent=`${date.toISOString().slice(0,19).replace('T',' ')} UTC · SUN ${solar.azimuth.toFixed(0)}° AZ / ${solar.elevation.toFixed(1)}° EL`;
   $("clock").textContent = new Date(state.t * 1000).toISOString().slice(11, 19);
@@ -1448,6 +1699,8 @@ function updateUI(alt: number) {
   $('airbrake').firstChild!.textContent = controlStyle === 'direct' ? 'Throttle − ' : 'Airbrake ';
   $('motion-effects').textContent = motionEffects ? 'Motion on' : 'Motion off';
   select('controls').value = controlStyle;
+  select('handling').value = smoothHandling ? 'smooth' : 'agile';
+  select('handling').disabled = controlStyle === 'direct';
   $("air-layer").textContent = environment.label;
   $("air-range").textContent = environment.range;
   const site = $("landing-site");
@@ -1494,8 +1747,13 @@ function updateUI(alt: number) {
   $('notice').classList.toggle('terrain-caution',altimetry?.level==='caution');
   $("notice").textContent = message;
 }
-$("restart").onclick = () => activeSummit && select('scenario').value==='summit' ? void flySummit(activeSummit,crestApproach) : reset();
+$("restart").onclick = () => {
+  if(shell.open)shell.toggle(false);
+  if(activeSummit && select('scenario').value==='summit')void flySummit(activeSummit,crestApproach);
+  else void startPreset(select("scenario").value);
+};
 $("pause").onclick = () => {
+  if(replayAt>=0){stopReplay();return;}
   paused = !paused;
   sync();
 };
@@ -1529,6 +1787,11 @@ select("warp").onchange = () => {timeRate = Number(select("warp").value);if(!TIM
 document.querySelectorAll("select").forEach((element) => {
   element.addEventListener("change", () => element.blur());
 });
+select('handling').onchange = () => {
+  smoothHandling = select('handling').value === 'smooth';
+  clearPilot();
+  try { localStorage.setItem('earth-fly-handling', select('handling').value); } catch {}
+};
 select('controls').onchange = () => {
   controlStyle = select('controls').value as ControlStyle; clearPilot(); control.reset();
   try { localStorage.setItem('earth-fly-controls', controlStyle); } catch {}
@@ -1576,6 +1839,7 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
   keys.add(k);
   if (e.repeat) return;
+  if(replayAt>=0){stopReplay();return;}
   if(k==='c'&&combat.active)combat.select(new T.Vector3(...state.p),weaponAim);
   if(k==='n')dropNuke();
   // Anti-submarine stores and sonar (loaded for the submarine hunt).
@@ -1709,7 +1973,7 @@ Promise.all([
     {const half=new Uint16Array(surface.global.length);for(let i=0;i<half.length;i++)half[i]=T.DataUtils.toHalfFloat(Math.max(0,surface.global[i]));const tex=new T.DataTexture(half,720,361,T.RedFormat,T.HalfFloatType);tex.minFilter=tex.magFilter=T.LinearFilter;tex.wrapS=T.RepeatWrapping;tex.needsUpdate=true;elevationMap.value=tex;}
     // Only an Alpine scenario or summit needs the Bernese Oberland warmed before the first frame; the default is London.
     const query=new URLSearchParams(location.search),defaultStart=!query.get('scenario')&&!query.get('summit');
-    if(!defaultStart){await surface.warm(46.55, 8.0, 9);void imagery.warm(46.55, 8.0);await surface.warm(46.727, 7.98, 9);await surface.warmReferenceDetail();}
+
     await scenery.init().catch((e) => {
       scenery.error = String(e);
     });
@@ -1723,8 +1987,8 @@ Promise.all([
     surface.meshSync = true;
     surface.live = true;
     ready = true;
-    void loadNightLights(LITE?3:4).then(texture=>{if(texture){nightUniforms.nightMap.value=texture;nightUniforms.nightReady.value=1;}}).catch(()=>{});
-    const requested=query.get("scenario");if(requested)reset(requested);
+
+    const requested=query.get("scenario");if(requested)await startPreset(requested);
     // Default sortie: airborne over the Thames at Wandsworth, 450 m up, heading for Westminster and the City 4 km ahead.
     // The loading screen stays up until the aircraft is placed, so nothing else flashes first.
     if(defaultStart){input('start-lat').value='51.482';input('start-lon').value='-0.180';input('start-alt').value='450';input('start-heading').value='61';input('start-speed').value='140';select('start-mode').value='flight';await ($('start-form') as HTMLFormElement).onsubmit?.(new SubmitEvent('submit',{cancelable:true}));throttle=.55;}
@@ -1742,17 +2006,20 @@ Promise.all([
       `Could not load local Earth assets: ${e}`;
     errors.push(String(e));
   });
-let last = performance.now();
+let frameInterval = 0, last = performance.now();
 function frame(now: number) {
   noteFrame(now - last);
-  const dt = Math.max(0.001, Math.min(tour&&!tour.completed?.25:.05, (now - last) / 1000));
+  const elapsed = Math.max(.001, (now - last) / 1000);
+  const dt = Math.min(tour&&!tour.completed?.25:.05, elapsed);
+  frameInterval = document.hidden || elapsed > 1 ? 0 : elapsed;
   last = now;
   if (ready) {
     perf.begin();
+    if(placing && terrainBuilder.error)placing=false;
     step(dt);
     perf.mark('physics');
     draw(dt);
-    perf.end(dt);
+    perf.end(frameInterval);
   }
   requestAnimationFrame(frame);
 }
@@ -1806,8 +2073,9 @@ Object.defineProperty(window, "earthStatus", {
     traffic:{surface:surfaceTraffic.stats,airliners:airTraffic.flights.map(f=>({id:f.id,type:AIRLINERS[f.type].name,phase:f.phase,route:f.route,speed:f.speed,p:f.p.toArray()})),orbitCatalog:orbitTraffic.rows.length,propagated:orbitTraffic.valid,orbitalStatus:orbitTraffic.status,destroyed:orbitTraffic.destroyed.size,radarReturns:radar.visible.length,utc:new Date(epoch.getTime()+state.t*1000+solarOffset*3600000).toISOString(),persistentPatrol:combat.persistent},
     supercruise:{active:supercruise.active,speed:supercruise.speed,goal:supercruise.goal,distance:supercruise.distance},satellite:{status:satellite.status,loaded:satellite.loaded,cache:satellite.cacheSize,origin:satellite.origin},combat:{active:combat.active,score:combat.score,hits:combat.hits,shots:combat.shots.length,targets:combat.targets.length,lock:combat.lock,lockTime:combat.lockTime,city:city.progress,detail:detail.progress,remaining:combat.remaining,completed:combat.completed,health:combat.health,taken:combat.taken,incoming:combat.incoming.length,down:combat.down},
     timeAcceleration:{requested:timeRate,effective:effectiveRate},aircraft:aircraftProfile,tour:tour?.summary(timeRate)??null,
-    controls: controlStyle, deliveredThrottle, airbrake, motionEffects, boostActive,
-    pilot: { mouseActive: mouseAim.active, aim: [mouseAim.x, mouseAim.y] },
+    controls: controlStyle, handling: smoothHandling ? 'smooth' : 'agile', handlingWeight, deliveredThrottle, airbrake, motionEffects, boostActive,
+    sky,weather,patrol,director,placing,
+    pilot: { touch: touchAim.toArray(), mouseActive: mouseAim.active, aim: [mouseAim.x, mouseAim.y] },
     sonic: { crossings: sonic.crossings, pulse: sonic.pulse, audioCues: audio.boomsPlayed, audioState: audio.context?.state, lastCue: audio.lastCue },
     torch,
     gear,
@@ -1820,7 +2088,7 @@ Object.defineProperty(window, "earthDebug", {
   value: {
     reset: (name: string) => {
       select("scenario").value = name;
-      reset(name);
+      return startPreset(name);
     },
     tick: (seconds: number) => {
       const was = paused;
@@ -1832,7 +2100,7 @@ Object.defineProperty(window, "earthDebug", {
     },
     setUTC:(iso:string)=>{const date=Date.parse(iso);if(!Number.isFinite(date))throw Error('Invalid UTC');epoch=new Date(date-state.t*1000);solarOffset=0;},
     terrain: surface,
-    supercruise,combat,satellite,nearImagery,city,detail,groundOverlay,bridges,water,sams,allied,hunt,missions,surfaceTraffic,startMission:(id:string)=>startMission(MISSIONS.find(m=>m.id===id)!),airTraffic,orbitTraffic,radar,
+    supercruise,combat,satellite,nearImagery,city,detail,groundOverlay,bridges,water,sams,sunShade,allied,hunt,missions,surfaceTraffic,startMission:(id:string)=>startMission(MISSIONS.find(m=>m.id===id)!),airTraffic,orbitTraffic,radar,
     view: { post,postFrame,fx,wideImagery,scene, patch, camera, renderer, atmospherePass, globe, scenery, flightEffects, audio,imagery,flightMap },
     state,
     rotation,
@@ -1965,10 +2233,11 @@ $("start-form").onsubmit = async (event) => {
     validateStart(lat, lon, alt, heading, speed);
     await surface.warm(lat, lon, 9);
     if (alt < 12000 || select("start-mode").value === "surface"){await surface.warm(lat, lon, 11);await surface.warmRegionalDetail(lat,lon);}
-    surface.applyStaged();
+    surface.applyStaged(true,lat,lon);
     void imagery.warm(lat, lon);
     reset("alps");
     const mode = select("start-mode").value;
+    flightMap.span=mode==="orbit"?40:mode==="descent"?10:alt<1500?.14:alt<10000?.55:3;
     const height =
       mode === "surface"
         ? VEHICLE.gearClearance
@@ -2009,7 +2278,7 @@ $("start-form").onsubmit = async (event) => {
       { surface, gear },
     );
     cameraSet = false;
-    epoch=middayEpoch();solarOffset=0;
+    epoch=flightEpoch(lat,lon);solarOffset=0;
     invalidatePatch();
     plannerWasPaused = false;
     planner.close();
@@ -2112,8 +2381,8 @@ function toggleSuper(goal:'free'|'orbit'|'descent'='free'){
 }
 $('super-toggle').onclick=()=>toggleSuper();$('climb-orbit').onclick=()=>toggleSuper('orbit');$('descend-world').onclick=()=>toggleSuper('descent');
 select('super-speed').onchange=()=>{supercruise.targetSpeed=Number(select('super-speed').value);};
-$('practice-start').onclick=()=>{stopTour();timeRate=1;select('warp').value='1';if(state.status!=='flying')toggleSuper();combat.start(new T.Vector3(...state.p),rotation,new T.Vector3(...state.v));paused=false;renderer.domElement.focus({preventScroll:true});};
-$('practice-stop').onclick=()=>{combat.startPatrol(new T.Vector3(...state.p),rotation,new T.Vector3(...state.v));};$('lock-target').onclick=()=>combat.select(new T.Vector3(...state.p),weaponAim);$('drop-nuke').onclick=dropNuke;
+$('practice-start').onclick=()=>{setPatrol(true);stopTour();timeRate=1;select('warp').value='1';if(state.status!=='flying')toggleSuper();combat.start(new T.Vector3(...state.p),rotation,new T.Vector3(...state.v));paused=false;renderer.domElement.focus({preventScroll:true});};
+$('practice-stop').onclick=()=>setPatrol(false);$('lock-target').onclick=()=>combat.select(new T.Vector3(...state.p),weaponAim);$('drop-nuke').onclick=dropNuke;
 for(const [id,missile]of [['fire-gun',false],['fire-missile',true]] as const){const b=$(id);b.onpointerdown=e=>{if(missile)missileHeld=true;else gunHeld=true;b.setPointerCapture(e.pointerId);};b.onpointerup=b.onpointercancel=b.onlostpointercapture=()=>{if(missile)missileHeld=false;else gunHeld=false;};b.onclick=e=>{if(e.detail===0)combat.fire(new T.Vector3(...state.p),new T.Vector3(...state.v),weaponAim,missile);};}
 combat.ground=p=>surface.radiusM(inertialToBody(p.toArray() as V,state.t,EARTH.rotation))/1000;
 combat.event=kind=>{if(kind==='enemyGun')return;audio.weaponCue(kind==='kill'||kind==='damage'||kind==='down'?'hit':kind==='wave'?'lock':kind);if(kind==='kill'){fx.flash=Math.min(.5,fx.flash+.22);fx.shake=1;}else if(kind==='down'){fx.flash=.7;fx.shake=1.6;}else if(kind==='damage')fx.shake=Math.max(fx.shake,.8);else if(kind==='hit')fx.shake=Math.max(fx.shake,.35);};
@@ -2122,21 +2391,50 @@ $('explore-world').onclick=()=>{explorePaused=paused;paused=true;clearPilot();wo
 $('explore-close').onclick=()=>worldDialog.close();$('explore-coordinates').onclick=()=>{worldDialog.close();$('planner-button').click();};let exploreHandoff=false;worldDialog.addEventListener('close',()=>{if(exploreHandoff){exploreHandoff=false;return;}paused=explorePaused;});
 // Tools inside Explore open their own dialog: put the pause back as it was before Explore, then let the tool take over.
 for(const id of ['tour-button','summits-button','radar-contacts'])$(id).addEventListener('click',()=>{if(!worldDialog.open)return;paused=explorePaused;exploreHandoff=true;worldDialog.close();},true);
+let courseRequest=0;
 /** Puts the aircraft at a mission start and arms its gates. */
 async function startMission(m:typeof MISSIONS[number]){
- ops.id='';if(!bridges.ready)await bridges.load();
- const first=bridges.eastSide(m.start.bridge),side=m.start.side==='east'?first:-first,rough=bridges.startFor(m.start.bridge,side,m.start.distance);if(!rough)return;
+ stopReplay();setPatrol(false);ops.id='';missions.stop();paused=true;
+ const ticket=++courseRequest;
+ clearPilot();
+ timeRate=effectiveRate=1;select('warp').value='1';
+ if(m.preset){
+   await startPreset(m.preset==="london"?"mach":m.preset);
+   if(ticket!==courseRequest)return;
+   epoch=new Date('2026-06-21T10:00:00Z');solarOffset=0;input('solar-time').value="0";
+   if(m.preset==="london"){
+     paused=true;
+     await surface.warm(51.495,-.137,11);
+     if(ticket!==courseRequest)return;
+     surface.applyStaged(true,51.495,-.137);
+     state.t=0;levelAt(51.495,-.137,500,53,3,m.speed,3);
+     throttle=.35;state.tele=undefined;invalidatePatch();placing=true;updatePatch();
+   }
+ }else{
+ const approach=m.start;
+ if(!approach)throw new Error("Course has no start");
+ if(!bridges.ready)await bridges.load();
+ if(ticket!==courseRequest)return;
+ const first=bridges.eastSide(approach.bridge),side=approach.side==='east'?first:-first,rough=bridges.startFor(approach.bridge,side,approach.distance);if(!rough)return;
  // Fine ground first: a bridge placed on the coarse global grid would sit at the wrong water level.
- await surface.warm(rough.lat,rough.lon,11);surface.applyStaged();bridges.relevel(m.start.bridge);const start=bridges.startFor(m.start.bridge,side,m.start.distance)!;
+ await surface.warm(rough.lat,rough.lon,11);if(ticket!==courseRequest)return;surface.applyStaged();bridges.relevel(approach.bridge);const start=bridges.startFor(approach.bridge,side,approach.distance)!;
  stopSuper();combat.clear();
- input('start-lat').value=start.lat.toFixed(6);input('start-lon').value=start.lon.toFixed(6);input('start-alt').value=Math.max(2.5,start.alt-surface.height(start.lat,start.lon)).toFixed(1);missionTrim=Math.min(12,4.6*(130/m.speed)**2);input('start-heading').value=start.heading.toFixed(1);input('start-speed').value=String(m.speed);select('start-mode').value='flight';
+ input('start-lat').value=start.lat.toFixed(6);input('start-lon').value=start.lon.toFixed(6);input('start-alt').value=Math.max(2.5,start.alt-surface.height(start.lat,start.lon)).toFixed(1);missionTrim=Math.min(12,4.6*(130/m.speed)**2);input('start-heading').value=((start.heading+(m.id==='tower-turn'?2.7:0))%360).toFixed(1);input('start-speed').value=String(m.speed);select('start-mode').value='flight';
  await ($('start-form') as HTMLFormElement).onsubmit?.(new SubmitEvent('submit',{cancelable:true}));
- throttle=.26;paused=false;bridgePrev=null;holdAgl=null;holdI=0;missions.start(m,state.t);worldPlace=m.title;renderer.domElement.focus({preventScroll:true});
+ throttle=.26;paused=false;bridgePrev=null;holdAgl=null;holdI=0;holdAcc=holdVs=0;
+ }
+ if(ticket!==courseRequest)return;
+ paused=false;bridgePrev=null;
+ if(!m.preset){placing=true;updatePatch();}
+ missions.conditions=sky;missions.start(m,state.t);
+ runRecord.points=[];runRecord.add(state.t,state.p,rotation);
+ previousRun.load(missions.key(m.id));flightMap.span=m.preset==="entry"?9:.047;
+ worldPlace=m.title;renderer.domElement.focus({preventScroll:true});
 }
 for(const o of OPS){const b=document.createElement('button');b.className='destination-card mission-card ops-card';b.innerHTML='<small>'+o.small+'</small><strong>'+o.title+'</strong>';b.title=o.detail;b.onclick=()=>{worldDialog.close();void startOps(o);};$('mission-grid').append(b);}
-for(const m of MISSIONS){const b=document.createElement('button');b.className='destination-card mission-card';const best=missions.bestFor(m.id);
- b.innerHTML='<small>'+(m.gates.length>1?m.gates.length+' bridges':'Bridge')+'</small><strong>'+m.title.replace(/^Fly under /,'')+'</strong>'+(best?'<span>Best '+Math.floor(best/60)+':'+(best%60).toFixed(1).padStart(4,'0')+'</span>':'');b.title=m.detail;if(m.gates.length===1)b.classList.add('chip-card');
- b.onclick=()=>{worldDialog.close();void startMission(m);};$('mission-grid').append(b);}
+for(const m of MISSIONS){const b=document.createElement('button');b.dataset.course=m.id;b.className='destination-card mission-card';const best=missions.bestFor(m.id);
+ b.innerHTML='<small>'+(m.preset?m.waypoints!.length+' checkpoints':m.gates.length>1?m.gates.length+' bridges':'Bridge')+'</small><strong>'+m.title.replace(/^Fly under /,'')+'</strong>'+(best?'<span>Best '+Math.floor(best/60)+':'+(best%60).toFixed(1).padStart(4,'0')+'</span>':'');b.title=m.detail;if(!m.preset && m.gates.length===1)b.classList.add('chip-card');
+ b.onclick=()=>{exploreHandoff=true;worldDialog.close();void startMission(m);};$('mission-grid').append(b);}
 for(const d of WORLD_DESTINATIONS){const b=document.createElement('button');b.className='destination-card';b.innerHTML='<small>'+d.region+'</small><strong>'+d.name+'</strong>';b.onclick=async()=>{b.disabled=true;try{const mode=select('explore-mode').value;worldDialog.close();$('start-lat').setAttribute('value',String(d.lat));for(const [id,v]of [['start-lat',d.lat],['start-lon',d.lon],['start-alt',mode==='orbit'?400000:mode==='descent'?120000:mode==='surface'?0:d.alt],['start-heading',d.heading],['start-speed',mode==='descent'?1500:220]] as const)($(id)as HTMLInputElement).value=String(v);select('start-mode').value=mode;await ($('start-form') as HTMLFormElement).onsubmit?.(new SubmitEvent('submit',{cancelable:true}));worldPlace=d.name;renderer.domElement.focus({preventScroll:true});}finally{b.disabled=false;}};$('destination-grid').append(b);}
 setInterval(()=>{if(worldPlace)$('region').textContent=worldPlace;const travel=supercruise.active;$('super-toggle').classList.toggle('on',travel);$('super-toggle').innerHTML=travel?'Superspeed on <kbd>Y</kbd>':'Superspeed <kbd>Y</kbd>';$('super-readout').textContent=travel?(supercruise.goal==='free'?'TERRAIN SHIELD':supercruise.goal==='orbit'?'CLIMBING TO 400 KM':'DESCENDING TO 2.5 KM AGL')+' · '+(supercruise.speed/1000).toFixed(2)+' km/s · fictional drive':'Y superspeed · W/S climb/dive · Ctrl brake';$('combat-panel').hidden=!combat.engaged;document.body.classList.toggle('combat-active',combat.engaged);$('combat-score').textContent=combat.completed?(combat.down?'SHOT DOWN · ':'SORTIE COMPLETE · ')+combat.score.toLocaleString()+' PTS':(combat.persistent?'PATROL':'WAVE '+combat.wave)+' · '+combat.score.toLocaleString()+' PTS'+(combat.persistent?'':' · '+Math.ceil(combat.remaining)+'s');$('combat-help').textContent=combat.completed?'Start another sortie to beat your score.':combat.lockTime>=.85?'TARGET LOCKED · X to launch':'C lock · Z / click gun · X missile · turn hard to dodge fire';},100);
 
@@ -2153,11 +2451,80 @@ radar.onNow=()=>{epoch=new Date(Date.now()-state.t*1000);solarOffset=0;input('so
 radar.onRendezvous=id=>{const instant=Date.now(),orbital=orbitTraffic.state(id,instant,state.t);if(!orbital)return;stopTour();supercruise.stop();combat.clear();
  epoch=new Date(instant-state.t*1000);solarOffset=0;input('solar-time').value='0';const pos=new T.Vector3(...orbital.p),velocity=new T.Vector3(...orbital.v),forward=velocity.clone().normalize(),up=pos.clone().normalize(),right=forward.clone().cross(up).normalize(),top=right.clone().cross(forward).normalize();
  state.p=pos.addScaledVector(forward,-1).toArray() as V;state.v=velocity.toArray() as V;rotation.setFromRotationMatrix(new T.Matrix4().makeBasis(right,top,forward.negate()));state.status='flying';state.body='';state.heat=0;state.structuralDamage=0;state.fuel=100;state.tele=undefined;
- throttle=0;torch=gear=assist=entry=false;timeRate=1;select('warp').value='1';cameraMode='chase';cameraSet=false;paused=false;lastTrafficTime=state.t;clearPilot();invalidatePatch();trails.reset();orbitTraffic.selected=id;radar.selected='sat-'+id;combat.startPatrol(new T.Vector3(...state.p),rotation,new T.Vector3(...state.v));combat.lock=1000000+id;sync();
+ throttle=0;torch=gear=assist=entry=false;timeRate=1;select('warp').value='1';cameraMode='chase';cameraSet=false;paused=false;lastTrafficTime=state.t;clearPilot();invalidatePatch();trails.reset();orbitTraffic.selected=id;radar.selected='sat-'+id;if(patrol)combat.startPatrol(new T.Vector3(...state.p),rotation,new T.Vector3(...state.v));if(patrol)combat.lock=1000000+id;sync();
 };
 // Screen layout and the one menu (Esc or ☰): moves the existing controls, so their wiring above stays as it is.
 const shell=new Shell({
- paused:()=>paused,setPaused:v=>{paused=v;sync();},
+ steer:(x,y)=>{touchAim.set(x,y);if(replayAt>=0 && (x||y))stopReplay();},
+ paused:()=>paused,setPaused:v=>{if(v)clearPilot();paused=v;sync();},
  activity:()=>missions.active?'mission':ops.id?'operation':tour&&!tour.completed?'tour':combat.active&&!combat.persistent?'dogfight':supercruise.active?'superspeed':null,
- endActivity:()=>{if(missions.active)missions.stop();if(ops.id){ops.id='';ops.status='idle';hunt.stop();}stopTour();if(combat.active&&!combat.persistent)$('practice-stop').click();stopSuper();},
+ endActivity:()=>{stopReplay();if(missions.active){missions.stop();flightMap.span=3;flightMap.gates=[];}if(ops.id)setPatrol(false);stopTour();if(combat.active&&!combat.persistent)$('practice-stop').click();stopSuper();},
 });
+
+// The logbook lives on this device. Keep the original calm-course records.
+const ladder=['under-tower','tower-turn','city-sprint','thames-run','skyline','alpine','daybreak'];
+function courseAfter(id?:string){
+  const i=id?ladder.indexOf(id):-1;
+  return i>=0?MISSIONS.find(m=>m.id===ladder[i+1]):undefined;
+}
+function refreshCareer(){
+  const total=missions.completions;
+  $('logbook').textContent=total+' / '+MISSIONS.length+' courses flown · '+(total>=3?'All liveries unlocked':total?'Complete three courses for Ember':'Complete one course for Atlantic');
+  select('livery').options[1].disabled=total<1;
+  select('livery').options[2].disabled=total<3;
+  for(const card of Array.from(document.querySelectorAll<HTMLButtonElement>('[data-course]'))){
+    const best=missions.bestFor(card.dataset.course!);
+    let badge=card.querySelector('span');
+    if(!badge){badge=document.createElement('span');card.append(badge);}
+    badge.textContent=best?'Best '+best.toFixed(1)+' s':'';
+  }
+}
+function stopReplay(){
+  if(replayAt<0)return;
+  replayAt=-1;paused=replayPaused;ship.position.set(0,0,0);
+  document.body.classList.remove('reviewing');$('review-run').textContent='Replay';sync();
+}
+$('anchor-objective').insertAdjacentHTML('beforeend',`
+<div id="flight-info" hidden></div>
+<div id="run-actions" hidden><button id="review-run">Replay</button><button id="retry-run">Retry</button><button id="next-run">Next course ↗</button></div>`);
+$('review-run').onclick=()=>{
+  if(replayAt>=0){stopReplay();return;}
+  if(missions.status!=='done'||runRecord.points.length<2)return;
+  replayEnd=runRecord.points.at(-1)![0];
+  replayStart=Math.max(runRecord.points[0][0],replayEnd-3.2);
+  replayAt=replayStart;replayPaused=paused;paused=true;clearPilot();
+  document.body.classList.add('reviewing');$('review-run').textContent='Back to flight';sync();
+};
+$('retry-run').onclick=()=>{if(missions.active)void startMission(missions.active);};
+$('next-run').onclick=()=>{const next=courseAfter(missions.active?.id);if(next)void startMission(next);};
+const firstCards=ladder.map(id=>document.querySelector<HTMLButtonElement>('[data-course="'+id+'"]')!);
+firstCards.forEach((button,i)=>{
+  button.classList.remove('chip-card');if(i<4)button.classList.add('course-step');
+  button.querySelector('small')!.textContent=['01   •   Training','02   •   Align left','03   •   Three gates','04   •   Ten gates','Scenic   •   London','Ridges   •   Alps','Entry   •   100 km'][i];
+});
+$('mission-grid').prepend(...firstCards);
+select('weather').onchange=()=>{
+  sky=select('weather').value as Sky;
+  if(missions.status==='flying'&&missions.active){
+    // A full retry keeps the old score and the new weather independent.
+    if(shell.open)shell.toggle(false);
+    void startMission(missions.active);
+  }else{missions.conditions=sky;refreshCareer();}
+};
+select('flight-world').onchange=()=>{
+  if(missions.active){missions.stop();flightMap.span=3;}
+  setPatrol(select('flight-world').value==='patrol');
+};
+input('director').onchange=()=>{director=input('director').checked;nextCut=state.t+1;};
+select('livery').onchange=()=>{
+  const name=select('livery').value;ship.userData.paint(name);
+  try{localStorage.setItem('earth-fly-paint',name);}catch{}
+};
+setPatrol(false);
+refreshCareer();
+try{
+  const paint=localStorage.getItem('earth-fly-paint');
+  if(paint&&Array.from(select('livery').options).some(o=>o.value===paint&&!o.disabled)){
+    select('livery').value=paint;ship.userData.paint(paint);
+  }
+}catch{}

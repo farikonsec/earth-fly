@@ -1,4 +1,5 @@
 import * as T from "three";
+import { screenCamera } from "./depth";
 /** Single-scattering visual approximation in km; not a full spectral/weather model. */
 export function atmosphere() {
   const material = new T.ShaderMaterial({
@@ -12,16 +13,21 @@ export function atmosphere() {
       cameraRotation: { value: new T.Matrix4() },
       sunDirection: { value: new T.Vector3() },
       gain: { value: 1.25 },
+      /** 1 while the local terrain hides the whole globe below the horizon: those rays need no light. */
+      covered: { value: 0 },
+      steps: { value: 48 },
     },
     vertexShader: `varying vec2 screenUV;void main(){screenUV=uv;gl_Position=vec4(position.xy,0.,1.);}`,
     fragmentShader: `precision highp float;
 varying vec2 screenUV;
-uniform vec3 eye;uniform mat4 inverseProjection;uniform mat4 cameraRotation;uniform vec3 sunDirection;uniform float gain;
+uniform vec3 eye;uniform mat4 inverseProjection;uniform mat4 cameraRotation;uniform vec3 sunDirection;uniform float gain;uniform float covered;uniform int steps;
 vec2 sphere(vec3 o,vec3 d,float r){float b=dot(o,d),q=b*b-dot(o,o)+r*r;if(q<0.)return vec2(1e8,-1e8);float s=sqrt(q);return vec2(-b-s,-b+s);}
 void main(){
   vec4 v=inverseProjection*vec4(screenUV*2.-1.,1.,1.);
   vec3 ray=normalize(mat3(cameraRotation)*v.xyz);
   vec2 shell=sphere(eye,ray,6471.);
+  // A 300 m margin leaves a thin band at the horizon, where the coarse far terrain sags under the sphere.
+  float below=sphere(eye,ray,6370.5).x;if(covered>.5&&below>0.&&below<1e7){gl_FragColor=vec4(0.);return;}
   float start=max(0.,shell.x),end=shell.y;
   vec2 ground=sphere(eye,ray,6370.8);
   if(ground.x>0.)end=min(end,ground.x);
@@ -30,10 +36,10 @@ void main(){
   float mu=dot(ray,sunDirection),phaseR=.75*(1.+mu*mu);
   float g=.76,phaseM=(1.-g*g)/pow(max(.04,1.+g*g-2.*g*mu),1.5);
   vec3 betaR=vec3(.0058,.0135,.0331),betaM=vec3(.004);
-  for(int i=0;i<48;i++){
+  float count=float(steps),warp=1.-smoothstep(0.,30.,length(eye)-6371.);
+  for(int i=0;i<steps;i++){
     // Concentrate samples near a low observer, where aerosol density changes fastest.
-    float a=float(i)/48.,b=(float(i)+1.)/48.;
-    float warp=1.-smoothstep(0.,30.,length(eye)-6371.);
+    float a=float(i)/count,b=(float(i)+1.)/count;
     float ta=mix(a,a*a,warp),tb=mix(b,b*b,warp);
     float stride=(end-start)*(tb-ta);
     vec3 p=eye+ray*(start+(ta+tb)*.5*(end-start));
@@ -57,5 +63,5 @@ void main(){
   });
   const scene = new T.Scene();
   scene.add(new T.Mesh(new T.PlaneGeometry(2, 2), material));
-  return { scene, material, camera: new T.Camera() };
+  return { scene, material, camera: screenCamera() };
 }

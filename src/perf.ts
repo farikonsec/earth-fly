@@ -36,7 +36,7 @@ export class Perf {
     while (this.ext && this.waiting.length && gl.getQueryParameter(this.waiting[0], gl.QUERY_RESULT_AVAILABLE)) {
       const q = this.waiting.shift()!; if (!gl.getParameter(this.ext.GPU_DISJOINT_EXT)) { this.gpuLast = gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6; this.gpu = this.gpu * 0.9 + this.gpuLast * 0.1; } gl.deleteQuery(q);
     }
-    this.times[this.cursor] = dt * 1000; this.cursor = (this.cursor + 1) % this.times.length;
+    if(dt>0){this.times[this.cursor] = dt * 1000; this.cursor = (this.cursor + 1) % this.times.length;}
     const memory = (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory;
     if (memory && now - this.heapAt > 250) { const used = memory.usedJSHeapSize; if (used > this.heap && this.heapAt) this.alloc = this.alloc * 0.8 + ((used - this.heap) / 1048576 / ((now - this.heapAt) / 1000)) * 0.2; this.heap = used; this.heapAt = now; }
     if (now - this.shown < 250) return; this.shown = now;
@@ -44,7 +44,7 @@ export class Perf {
     const c = this.graph.getContext("2d")!; c.clearRect(0, 0, 240, 60); c.fillStyle = "#0008"; c.fillRect(0, 0, 240, 60);
     for (const [ms, colour] of [[16.7, "#4fd18a66"], [33.3, "#ffb35c66"]] as const) { c.fillStyle = colour; c.fillRect(0, 60 - ms, 240, 1); }
     for (let i = 0; i < 240; i++) { const t = this.times[(this.cursor + i) % 240]; c.fillStyle = t > 33.3 ? "#ff5e62" : t > 18 ? "#ffb35c" : "#9fe8b4"; c.fillRect(i, 60 - Math.min(60, t), 1, Math.min(60, t)); }
-    const cpu = now - this.start, lines = [`${(1000 / Math.max(1, median)).toFixed(0)} fps · median ${median.toFixed(1)} ms · worst 1% ${slow.toFixed(1)} ms`,
+    const cpu = now - this.start, lines = [`${(1000 / Math.max(1, median)).toFixed(0)} fps median · frame ${median.toFixed(1)} ms · worst 1% ${slow.toFixed(1)} ms`,
       `main thread ${cpu.toFixed(1)} ms${this.ext ? ` · GPU ${this.gpu.toFixed(1)} ms` : " · GPU timer unavailable"}`,
       ...Array.from(this.stages, ([name, ms]) => `  ${name.padEnd(9)} ${ms.toFixed(2)} ms`),
       `${info.tier} quality · ${info.width}×${info.height} @${info.ratio.toFixed(2)}`, `${info.calls} draws · ${(info.triangles / 1000).toFixed(0)}k tris`,

@@ -1,5 +1,6 @@
 import * as T from "three";
 import { cloudFragment, cloudNoise } from "./cloud-volume";
+import { depthTexture, sceneDepthGLSL, screenCamera } from "./depth";
 import { nukeFragment, type NukeFrame } from "./nuke";
 
 const VERT = `varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}`;
@@ -46,7 +47,7 @@ export class PostFX {
   private up: T.WebGLRenderTarget[] = [];
   private quad = new T.Mesh(new T.PlaneGeometry(2, 2));
   private quadScene = new T.Scene();
-  private quadCamera = new T.Camera();
+  private quadCamera = screenCamera();
   private cloudPass: T.ShaderMaterial;
   private nukePass: T.ShaderMaterial;
   private nukeTarget: T.WebGLRenderTarget;
@@ -59,13 +60,14 @@ export class PostFX {
   readonly levels = 6;
   /** 0 low, 1 medium, 2 high: sets cloud resolution and bloom depth; the host sets pixel ratio and reflections. */
   tier = 2;
+  rain=0; coverage=0;
   private get bloom() { return this.tier === 0 ? 4 : this.tier === 1 ? 5 : 6; }
   setTier(tier: number) { if (tier === this.tier) return; this.tier = tier; this.resize(); }
   constructor(private renderer: T.WebGLRenderer, weather: { value: T.Texture | null }, elevation: { value: T.Texture | null }) {
     this.quad.frustumCulled = false;
     this.quadScene.add(this.quad);
     const size = renderer.getDrawingBufferSize(new T.Vector2());
-    this.scene = new T.WebGLRenderTarget(size.x, size.y, { type: T.HalfFloatType, samples: 0, depthTexture: new T.DepthTexture(size.x, size.y) });
+    this.scene = new T.WebGLRenderTarget(size.x, size.y, { type: T.HalfFloatType, samples: 0, depthTexture: depthTexture(size.x, size.y) });
     this.scene.texture.generateMipmaps = false;
     this.cloudTarget = hdr(1, 1);
     this.merged = hdr(1, 1);
@@ -76,7 +78,7 @@ export class PostFX {
       inverseProjection: { value: new T.Matrix4() }, cameraWorld: { value: new T.Matrix4() },
       eye: { value: new T.Vector3() }, eyeNoise: { value: new T.Vector3() }, sunDirection: { value: new T.Vector3() },
       sunLight: { value: new T.Color() }, skyLight: { value: new T.Color() }, hazeColor: { value: new T.Color() },
-      spin: { value: 0 }, depthScale: { value: 1 }, hazeK: { value: 0.01 }, fade: { value: 1 }, shellTop: { value: 6 }, time: { value: 0 },
+      spin: { value: 0 }, depthScale: { value: 1 }, hazeK: { value: 0.01 }, coverage: { value: 0 }, fade: { value: 1 }, shellTop: { value: 6 }, time: { value: 0 },
     });
     this.nukePass = pass(nukeFragment, {
       tDepth: { value: this.scene.depthTexture }, noiseMap: this.cloudPass.uniforms.noiseMap,
@@ -87,15 +89,15 @@ export class PostFX {
       cap: { value: new T.Vector4(3, 1, 0.6, 1) }, stem: { value: new T.Vector4(0.4, 1, 0, 0) }, surge: { value: new T.Vector4(2, 0.3, 1, 1) }, shock: { value: new T.Vector4(5, 1, 1, 2.6) }, bound: { value: new T.Vector2(2, 4) },
     });
     this.mergePass = pass(/* glsl */ `precision highp float;varying vec2 vUv;uniform sampler2D tScene;uniform sampler2D tCloud;uniform sampler2D tNuke;uniform sampler2D tDepth;uniform vec2 cloudTexel;uniform float cloudOn;uniform float nukeOn;
-void main(){
+${sceneDepthGLSL}void main(){
   vec3 scene=texture2D(tScene,vUv).rgb;
   if(cloudOn<.5&&nukeOn<.5){gl_FragColor=vec4(scene,1.);return;}
   // Depth-aware upsample keeps half-resolution cloud from haloing around the aircraft and ridges.
-  float depth=texture2D(tDepth,vUv).r;
+  float depth=sceneDepth(tDepth,vUv);
   vec2 cell=vUv/cloudTexel-.5,base=(floor(cell)+.5)*cloudTexel,f=fract(cell);
   vec4 sum=vec4(0.),blast=vec4(0.);float weight=0.;
   for(int i=0;i<4;i++){vec2 o=vec2(float(i-(i/2)*2),float(i/2)),uv=base+o*cloudTexel;
-    float w=mix(1.-f.x,f.x,o.x)*mix(1.-f.y,f.y,o.y)/(1e-5+abs(texture2D(tDepth,uv).r-depth)*4000.);
+    float w=mix(1.-f.x,f.x,o.x)*mix(1.-f.y,f.y,o.y)/(1e-5+abs(sceneDepth(tDepth,uv)-depth)*4000.);
     if(cloudOn>.5)sum+=texture2D(tCloud,uv)*w;if(nukeOn>.5)blast+=texture2D(tNuke,uv)*w;weight+=w;}
   if(cloudOn>.5){vec4 cloud=sum/max(weight,1e-8);scene=scene*cloud.a+cloud.rgb;}
   if(nukeOn>.5){vec4 n=blast/max(weight,1e-8);scene=scene*n.a+n.rgb;}
@@ -115,7 +117,7 @@ void main(){vec3 c=texture2D(tMap,vUv+texel*vec2(-1.,0.)).rgb+texture2D(tMap,vUv
   gl_FragColor=vec4(texture2D(tBase,vUv).rgb+c/12.*spread,1.);}`, { tMap: { value: null }, tBase: { value: null }, texel: { value: new T.Vector2() }, spread: { value: 0.8 } });
     this.finalPass = pass(/* glsl */ `precision highp float;varying vec2 vUv;
 uniform sampler2D tScene;uniform sampler2D tBloom;uniform float exposure;uniform float time;uniform float aspect;
-uniform vec2 texel;uniform float speedBlur;uniform float shock;uniform vec2 shockCentre;uniform vec3 sunScreen;uniform float flash;uniform float damage;uniform float warp;
+uniform vec2 texel;uniform float rain; uniform float speedBlur;uniform float shock;uniform vec2 shockCentre;uniform vec3 sunScreen;uniform float flash;uniform float damage;uniform float warp;
 vec3 fit(vec3 v){vec3 a=v*(v+.0245786)-.000090537,b=v*(.983729*v+.432951)+.238081;return a/b;}
 vec3 aces(vec3 c){c*=exposure/.6;c=mat3(.59719,.076,.0284,.35458,.90834,.13383,.04823,.01566,.83777)*c;c=fit(c);return clamp(mat3(1.60475,-.10208,-.00327,-.53108,1.10813,-.07276,-.07367,-.00605,1.07602)*c,0.,1.);}
 vec3 encode(vec3 c){return mix(c*12.92,1.055*pow(c,vec3(1./2.4))-.055,step(.0031308,c));}
@@ -155,6 +157,18 @@ void main(){
     float halo=exp(-length(centred-s)*5.5)*.16;
     color+=vec3(1.,.9,.74)*(g*vec3(.7,.95,1.2)+streak*vec3(.6,.8,1.4)+halo)*sunScreen.z;}
   color+=vec3(1.,.93,.8)*flash*(.5+.5*smoothstep(.9,0.,radial));
+  if(rain>.001){
+    vec2 p=centred;
+    p.x+=p.y*.18;
+    float drops=0.;
+    for(int i=0;i<2;i++){
+      vec2 cell=p*vec2(185.,13.)*(1.+float(i)*.6);
+      cell.y+=time*(17.+4.*float(i))+hash(vec2(floor(cell.x),2.))*19.;
+      float seed=hash(floor(cell));
+      drops+=step(1.-rain*.16,seed)*(1.-smoothstep(.01,.15,abs(fract(cell.x)-.5)))*smoothstep(.18,.92,fract(cell.y));
+    }
+    color=mix(color,vec3(.18,.25,.31),rain*.15)+drops*.24*rain;
+  }
   color=aces(color);
   // Filmic grade: gentle teal lift in shadows, warm highlights, restrained saturation boost.
   float luma=dot(color,vec3(.2126,.7152,.0722));
@@ -166,7 +180,7 @@ void main(){
   color=encode(clamp(color,0.,1.));
   color+=(hash(gl_FragCoord.xy+fract(time)*61.)-.5)*.016;
   gl_FragColor=vec4(color,1.);
-}`, { tScene: { value: this.merged.texture }, tBloom: { value: null }, texel: { value: new T.Vector2() }, exposure: { value: 1.25 }, time: { value: 0 }, aspect: { value: 1 }, speedBlur: { value: 0 }, shock: { value: 0 }, shockCentre: { value: new T.Vector2(0.5, 0.5) }, sunScreen: { value: new T.Vector3() }, flash: { value: 0 }, damage: { value: 0 }, warp: { value: 0 } });
+}`, { tScene: { value: this.merged.texture }, tBloom: { value: null }, texel: { value: new T.Vector2() }, exposure: { value: 1.25 }, time: { value: 0 }, aspect: { value: 1 }, rain: {value:0}, speedBlur: { value: 0 }, shock: { value: 0 }, shockCentre: { value: new T.Vector2(0.5, 0.5) }, sunScreen: { value: new T.Vector3() }, flash: { value: 0 }, damage: { value: 0 }, warp: { value: 0 } });
     this.resize();
   }
   resize() {
@@ -204,7 +218,7 @@ void main(){
       u.eye.value.copy(frame.eye); u.eyeNoise.value.copy(frame.eyeNoise); u.sunDirection.value.copy(frame.sunDirection);
       u.sunLight.value.copy(frame.sunLight); u.skyLight.value.copy(frame.skyLight); u.hazeColor.value.copy(frame.hazeColor);
       u.spin.value = frame.spin; u.depthScale.value = Math.log2(frame.camera.far + 1); u.hazeK.value = frame.hazeK;
-      u.fade.value = frame.cloudFade; u.shellTop.value = frame.shellTop; u.time.value = frame.time;
+      u.coverage.value=this.coverage;u.fade.value = frame.cloudFade; u.shellTop.value = frame.shellTop; u.time.value = frame.time;
       this.draw(this.cloudPass, this.cloudTarget);
     }
     const nuke = frame.nuke ?? null;
@@ -244,7 +258,7 @@ void main(){
     f.tBloom.value = this.up[0].texture; f.exposure.value = frame.exposure; f.time.value = frame.time % 1000;
     f.aspect.value = frame.camera.aspect; f.speedBlur.value = frame.speedBlur; f.shock.value = frame.shock;
     f.shockCentre.value.copy(frame.shockCentre); f.sunScreen.value.copy(frame.sunScreen); f.flash.value = frame.flash;
-    f.damage.value = frame.damage; f.warp.value = frame.warp;
+    f.rain.value=this.rain; f.damage.value = frame.damage; f.warp.value = frame.warp;
     this.draw(this.finalPass, null);
   }
 }

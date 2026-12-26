@@ -12,6 +12,8 @@ export function satelliteModel(iss=false){
 }
 export class OrbitalTraffic{
  rows:OrbitalElement[]=[];contacts:RadarContact[]=[];targets:Drone[]=[];destroyed=new Set<number>();group=new T.Group();status='Loading orbital catalog';valid=0;source:{retrieved:string;count:number}|null=null;selected:number|null=25544;private assembly=new Map<number,number>();
+ /** 0 hides the distant points, as daylight does from the ground; the radar still lists them. */
+ set glow(v:number){(this.points.material as T.PointsMaterial).opacity=.8*v;this.points.visible=v>.01;}
  private shownModels=0;private skipped=0;private ids=new Int32Array();private index=new Map<number,number>();private distance=new Float64Array();private worker=new Worker(new URL('./orbits.worker.ts',import.meta.url),{type:'module'});private values=new Float64Array();private utc=0;private frameT=0;private busy=false;private lastRequest=-Infinity;private records=new Map<number,ReturnType<typeof json2satrec>>();private models=new Map<number,T.Group>();private lastScan=-Infinity;private nearest:number[]=[];private pointGeo=new T.BufferGeometry();private points:T.Points;private dots=new Float32Array(512*3);private colors=new Float32Array(512*3);
  constructor(){
   this.pointGeo.setAttribute('position',new T.BufferAttribute(this.dots,3));this.pointGeo.setAttribute('color',new T.BufferAttribute(this.colors,3));
