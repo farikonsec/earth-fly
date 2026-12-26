@@ -42,6 +42,16 @@ export class FlightMap {
   this.canvas.onkeyup=e=>{if(['+','=','-','f','F'].includes(e.key))e.stopPropagation();};
   this.canvas.onkeydown=e=>{if(['+','=','-','f','F'].includes(e.key)){e.preventDefault();e.stopPropagation();if(e.key.toLowerCase()==='f'){this.following=true;this.manualZoom=false;}else this.zoom(e.key==='-'?2:.5);}};
  }
+ private small=new WeakMap<OffscreenCanvas,OffscreenCanvas[]>();
+ /** A copy no more than twice as wide as it is drawn, halved step by step: shrinking a sharp photo in one go turns it to speckle. */
+ private shrunk(im:OffscreenCanvas,width:number){
+  let steps=this.small.get(im);if(!steps)this.small.set(im,steps=[]);
+  let out=im;for(let k=0;out.width>width*2&&out.width>64;k++){
+   if(!steps[k]){const next=steps[k]=new OffscreenCanvas(out.width>>1,out.height>>1);next.getContext('2d')!.drawImage(out,0,0,next.width,next.height);}
+   out=steps[k];
+  }
+  return out;
+ }
  zoom(factor:number){this.manualZoom=true;this.span=T.MathUtils.clamp(this.span*factor,.015,360);}
  reset(){this.manualZoom=false;this.gates=[];this.route=[];this.trail=[];this.lastTime=-1;this.following=true;}
  update(lat:number,lon:number,heading:number,time:number,features:Feature[],imagery:Imagery){
@@ -56,7 +66,7 @@ export class FlightMap {
   if(projection.polar&&this.mapPixels){const cw=Math.min(w,360),ch=Math.round(cw*h/w);if(this.polarCanvas.width!==cw||this.polarCanvas.height!==ch){this.polarCanvas.width=cw;this.polarCanvas.height=ch;}const pc=this.polarCanvas.getContext('2d')!,pixels=pc.createImageData(cw,ch),source=this.mapPixels;for(let y=0;y<ch;y++)for(let x=0;x<cw;x++){const geo=projection.invert(x/cw*w,y/ch*h),ix=((Math.floor((geo.lon+180)/360*1440)%1440)+1440)%1440,iy=Math.max(0,Math.min(719,Math.floor((90-geo.lat)/180*720))),i=(y*cw+x)*4,j=(iy*1440+ix)*4;pixels.data.set(source.data.subarray(j,j+4),i);}pc.putImageData(pixels,0,0);c.drawImage(this.polarCanvas,0,0,w,h);}
   const atlas=(im:OffscreenCanvas,o:{x:number;y:number;z:number})=>{if(projection.polar)return;const n=2**o.z,toLat=(y:number)=>Math.atan(Math.sinh(Math.PI*(1-2*y/n)))*180/Math.PI,west=o.x/n*360-180,east=(o.x+3)/n*360-180;
    // Latitude strips remove the Mercator/equirectangular mismatch when zoomed out.
-   for(let i=0;i<24;i++){const north=toLat(o.y+i/8),south=toLat(o.y+(i+1)/8),a=project(north,west),b=project(south,east);const width=1080/n/this.span*w;for(const offset of [-360/this.span*w,0,360/this.span*w])c.drawImage(im,0,i*32,768,32,a[0]+offset,a[1],width,b[1]-a[1]);}};
+   for(let i=0;i<24;i++){const north=toLat(o.y+i/8),south=toLat(o.y+(i+1)/8),a=project(north,west),b=project(south,east);const width=1080/n/this.span*w;if(!i)im=this.shrunk(im,width*dpr);for(const offset of [-360/this.span*w,0,360/this.span*w])c.drawImage(im,0,i*im.height/24,im.width,im.height/24,a[0]+offset,a[1],width,b[1]-a[1]);}};
   if(imagery.overview)atlas(imagery.overview.image,imagery.overviewOrigin);
   if(imagery.origin&&imagery.texture)atlas(imagery.texture.image,imagery.origin);
   if(this.wideImagery?.texture&&this.wideImagery.origin)atlas(this.wideImagery.texture.image,this.wideImagery.origin);

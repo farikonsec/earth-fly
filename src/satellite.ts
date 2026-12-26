@@ -6,6 +6,16 @@ export function satelliteZoom(alt:number,speed:number,lat:number){
  const metres=Math.max(600,alt*.9,speed*7),mpp=metres/256;
  return T.MathUtils.clamp(Math.floor(Math.log2(156543*Math.max(.1,Math.cos(lat*Math.PI/180))/mpp)),7,15);
 }
+/** The source answers with a flat grey "Map data not yet available" card, not an error, where it has no picture. */
+export function placeholderPixels(d:ArrayLike<number>){
+ let grey=0;const n=d.length/4;for(let i=0;i<n;i++)if(Math.abs(d[i*4]-204)<4&&Math.abs(d[i*4+1]-204)<4&&Math.abs(d[i*4+2]-204)<4)grey++;
+ return grey>n*.8;
+}
+let probe:OffscreenCanvasRenderingContext2D|null=null;
+function isPlaceholder(im:ImageBitmap){
+ probe??=new OffscreenCanvas(32,32).getContext('2d',{willReadFrequently:true})!;probe.imageSmoothingEnabled=false;
+ probe.drawImage(im,0,0,32,32);return placeholderPixels(probe.getImageData(0,0,32,32).data);
+}
 /** Live display only: no scraping/bulk download. Bounded RAM cache and graceful bundled fallback. */
 export class SatelliteImagery {
  texture:T.CanvasTexture<OffscreenCanvas>|null=null;origin:AtlasOrigin|null=null;previous:T.CanvasTexture<OffscreenCanvas>|null=null;previousOrigin:AtlasOrigin|null=null;
@@ -15,14 +25,18 @@ export class SatelliteImagery {
  boost=0;
  private cache=new Map<string,ImageBitmap>();private request=0;private lastAttempt=0;
  private partial=false;
- private async tile(z:number,x:number,y:number){
+ private blank=new Set<string>();
+ /** The tile's picture, or null where the source has none this sharp: open sea ends at about zoom 13. */
+ private async tile(z:number,x:number,y:number):Promise<ImageBitmap|null>{
   const key=z+'/'+y+'/'+x;
+  if(this.blank.has(key)||this.blank.has((z-1)+'/'+(y>>1)+'/'+(x>>1))){this.blank.add(key);return null;}
   let im=this.cache.get(key);
   if(!im){
    const url='https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/'+key;
    const r=await fetch(url,{signal:AbortSignal.timeout(4500)});
    if(!r.ok)throw Error('Imagery '+r.status);
-   im=await createImageBitmap(await r.blob());
+   const data=await r.blob();im=await createImageBitmap(data);
+   if(data.size<4000&&isPlaceholder(im)){im.close();if(this.blank.size>6000)this.blank.clear();this.blank.add(key);return null;}
    this.cache.set(key,im);this.loaded++;
   }
   return im;
@@ -35,22 +49,23 @@ export class SatelliteImagery {
   const k=2**this.boost,side=3*k,zz=z+this.boost,nn=n*k,canvas=new OffscreenCanvas(768*k,768*k),ctx=canvas.getContext('2d')!;
   try{
    let cursor=0, partial=false;
-   const parents=new Map<string,Promise<ImageBitmap>>();
+   // Siblings that fall back share a single request for their parent.
+   const parents=new Map<string,Promise<ImageBitmap|null>>();
    const worker=async()=>{
     while(cursor<side*side){
      const i=cursor++,col=i%side,row=Math.floor(i/side);
      const x=((origin.x*k+col)%nn+nn)%nn,y=origin.y*k+row;
-     try{
-      const im=await this.tile(zz,x,y);
-      ctx.drawImage(im,col*256,row*256,256,256);
-     }catch{
-      // Crop just the missing quadrant. Siblings share a single parent request.
-      partial=true;
-      const px=x>>1,py=y>>1,key=px+'/'+py;
-      if(!parents.has(key))parents.set(key,this.tile(zz-1,px,py));
-      const im=await parents.get(key)!;
-      ctx.drawImage(im,(x%2)*im.width/2,(y%2)*im.height/2,im.width/2,im.height/2,col*256,row*256,256,256);
+     let im:ImageBitmap|null=null,up=0;
+     try{im=await this.tile(zz,x,y);}catch{partial=true;}
+     // Where there is no picture, enlarge the matching part of the nearest coarser one.
+     while(!im&&zz-up>1){
+      up++;const px=x>>up,py=y>>up,key=up+'/'+px+'/'+py;
+      if(!parents.has(key))parents.set(key,this.tile(zz-up,px,py));
+      im=await parents.get(key)!;
      }
+     if(!im)throw Error('No imagery here');
+     const d=2**up,w=im.width/d,h=im.height/d;
+     ctx.drawImage(im,x%d*w,y%d*h,w,h,col*256,row*256,256,256);
     }
    };
    const jobs=await Promise.allSettled(Array.from({length:3*k},worker));

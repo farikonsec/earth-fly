@@ -9,6 +9,15 @@ import type { MvtLayer } from "./mvt";
  * over 2.3 km) with markings, and a wide one (about 6 m per pixel over 9 km).
  */
 export interface OverlayTile { paintData?:ArrayBuffer; x: number; y: number; layers: Record<string, MvtLayer> }
+/**
+ * The square of zoom-14 tiles around a point that are all loaded, as [west tile, north tile, tiles across]; zero across
+ * when even the middle one is missing. Inside it the mapped shoreline is complete, so the coarse world mask is not needed.
+ */
+export function coveredSquare(x: number, y: number, tiles: { x: number; y: number }[]): [number, number, number] {
+  const have = new Set(tiles.map((t) => t.x + "/" + t.y)), all = (k: number) => { for (let i = -k; i <= k; i++) for (let j = -k; j <= k; j++) if (!have.has(x + i + "/" + (y + j))) return false; return true; };
+  let k = -1; while (k < 4 && all(k + 1)) k++;
+  return k < 0 ? [0, 0, 0] : [x - k, y - k, 2 * k + 1];
+}
 /** Side of the CPU water mask: 2,304 painted pixels over 3 zoom-15 tiles become 576, about 6 m each at London. */
 const MASK = 576;
 /** One clip level, drawn into its own rectangle of the shared canvas (the shader has few texture units to spare). */
@@ -28,7 +37,7 @@ export class GroundOverlay {
     // Origins are copies: they change only when a repainted texture is published, so roads never sit on stale tiles.
     overlayMap: { value: this.texture as T.Texture }, overlayNearOrigin: { value: new T.Vector3(-1e6, -1e6, 15) }, overlayFarOrigin: { value: new T.Vector3(-1e6, -1e6, 13) },
     overlayFine: { value: null as T.Texture | null }, overlayFineOrigin: { value: new T.Vector3(-1e6, -1e6, 17) },
-    overlayReady: { value: 0 }, overlayNight: { value: 0 },
+    overlayCover: { value: new T.Vector3() }, overlayReady: { value: 0 }, overlayNight: { value: 0 },
   };
   constructor() {
     const setup = (t: T.CanvasTexture<OffscreenCanvas>) => { t.colorSpace = T.SRGBColorSpace; t.anisotropy = 16; t.minFilter = T.LinearMipmapLinearFilter; t.generateMipmaps = true; };
@@ -44,6 +53,7 @@ export class GroundOverlay {
             this.swap(this.texture,data.shared);
             this.uniforms.overlayNearOrigin.value.copy(this.levels[1].origin);
             this.uniforms.overlayFarOrigin.value.copy(this.levels[2].origin);
+            this.uniforms.overlayCover.value.copy(this.cover);
           }
           if(data.fine){
             this.swap(this.fine.own!.texture,data.fine);
@@ -59,6 +69,8 @@ export class GroundOverlay {
   }
   private worker:Worker|null=null;
   private painting=false;
+  /** Fully mapped square of the wide level as last painted; published together with its texture. */
+  private cover=new T.Vector3();
   private sent=new Map<string,ArrayBuffer>();
   private fallback(){
     this.worker?.terminate();this.worker=null;this.painting=false;this.sent.clear();
@@ -127,6 +139,7 @@ export class GroundOverlay {
         if (off) level.origin.set(Math.floor(x) - 1, Math.floor(y) - 1, level.zoom);
         if(this.worker)changed.push(level);
         else this.paint(level, tiles, lat);
+        if (level === this.levels[2]) this.cover.set(...coveredSquare(Math.floor(x * 2), Math.floor(y * 2), tiles));
         level.drawnRevision = revision; level.drawnAt = time;
         if (level === this.fine) fineDirty = true; else sharedDirty = true;
         if (!this.worker && level === this.levels[1]) this.refreshWaterMask(level);
@@ -150,6 +163,7 @@ export class GroundOverlay {
       return;
     }
     if (sharedDirty) this.publish("shared", this.canvas, this.texture, [[this.levels[1], this.uniforms.overlayNearOrigin.value], [this.levels[2], this.uniforms.overlayFarOrigin.value]]);
+    if (sharedDirty) this.uniforms.overlayCover.value.copy(this.cover);
     if (fineDirty && this.fine.own) this.publish("fine", this.fine.own.canvas, this.fine.own.texture, [[this.fine, this.uniforms.overlayFineOrigin.value]]);
   }
   private paint(level: Level, tiles: OverlayTile[], lat: number) {
@@ -162,8 +176,8 @@ export class GroundOverlay {
 
 /** Shader side: same tile mapping as the satellite atlases. Declares overlayWater/overlayPaint for later stages. */
 export const overlayGLSL = /* glsl */ `
-uniform sampler2D overlayMap;uniform vec3 overlayNearOrigin;uniform vec3 overlayFarOrigin;uniform sampler2D overlayFine;uniform vec3 overlayFineOrigin;uniform float overlayReady;uniform float overlayNight;
-float overlayWater=0.,overlayPaint=0.;
+uniform sampler2D overlayMap;uniform vec3 overlayNearOrigin;uniform vec3 overlayFarOrigin;uniform sampler2D overlayFine;uniform vec3 overlayFineOrigin;uniform float overlayReady;uniform float overlayNight;uniform vec3 overlayCover;
+float overlayWater=0.,overlayPaint=0.,overlayMapped=0.;
 vec2 overlayUV(vec3 origin,vec2 geo,out float inside){
   vec2 rel=webTile(origin,geo);vec2 uv=vec2(rel.x/3.,1.-rel.y/3.);
   float edge=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));inside=smoothstep(0.,.04,edge);
@@ -176,6 +190,8 @@ vec3 applyOverlay(vec3 base,vec2 geo){
   float inNear,inFar;vec4 near=readOverlay(overlayNearOrigin,geo,vec4(0.,2304./3840.,1.,0.),inNear),far=readOverlay(overlayFarOrigin,geo,vec4(2304./3840.,1536./3840.,1536./2304.,0.),inFar);
   float inFine;vec4 fine=texture2D(overlayFine,overlayUV(overlayFineOrigin,geo,inFine));
   vec4 o=mix(mix(far*inFar,near,inNear),fine,inFine);
+  // 1 where every map tile is loaded, so "no water painted" really means dry land.
+  if(overlayCover.z>.5){vec2 t=webTile(vec3(overlayCover.xy,14.),geo);float edge=min(min(t.x,t.y),min(overlayCover.z-t.x,overlayCover.z-t.y));overlayMapped=smoothstep(0.,.12,edge)*smoothstep(.93,1.,max(inFar,max(inNear,inFine)));}
   // Pure blue marks water: hand it to the water shading instead of painting it.
   float blue=clamp((o.b-max(o.r,o.g))*1.6,0.,1.);overlayWater=o.a*blue;overlayPaint=o.a*(1.-blue);
   return mix(base,o.rgb,overlayPaint);

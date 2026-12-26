@@ -637,10 +637,13 @@ terrainMaterial.onBeforeCompile = (shader) => {
     if(all(greaterThanEqual(coastUV,vec2(0.)))&&all(lessThanEqual(coastUV,vec2(1.))))waterBlend=texture2D(regionMask,coastUV).g;
     vec2 thamesUV=(vGeography-vec2(-.17,51.475))/vec2(.18,.06);
     float thames=0.;if(all(greaterThanEqual(thamesUV,vec2(0.)))&&all(lessThanEqual(thamesUV,vec2(1.))))thames=texture2D(regionMask,thamesUV).b;
+    float coarseSea=smoothstep(.35,.65,waterBlend);
+    // The world mask is kilometres wide at the coast; where the mapped shoreline is loaded, that decides instead.
+    waterBlend*=1.-overlayMapped;
     waterBlend=max(waterBlend,thames);
     // Open the ground along the surveyed bank; the water surface behind it fills the gap.
     if(planeWater>.5&&thames>.5&&viewDistance<4.4)discard;
-    float rawWater=waterBlend;
+    float rawWater=max(waterBlend,coarseSea*overlayWater);
     waterBlend=smoothstep(.35,.65,waterBlend);
     // Fine satellite land colour protects small islands missing from the coarse ocean mask.
     vec4 islandDetail=readSatellite(satelliteMap,satelliteOrigin,vGeography);
@@ -649,7 +652,7 @@ terrainMaterial.onBeforeCompile = (shader) => {
     // A silty tidal river reads as warm land in imagery; the surveyed outline wins.
     waterBlend=max(waterBlend,smoothstep(.35,.65,thames));
     // Painted rivers, canals and lakes from the ground overlay share the same water shading.
-    waterBlend=max(waterBlend,overlayWater);float inland=overlayWater;
+    waterBlend=max(waterBlend,overlayWater);float inland=overlayWater*(1.-coarseSea);
     // Within reach of the mirror surface, terrain still flagged as river is the bank sloping out of it: wet foreshore, not more water.
     float shoreline=planeWater*(1.-smoothstep(4.,6.5,viewDistance))*max(smoothstep(.35,.65,thames),overlayWater);
     waterBlend*=1.-shoreline;outgoingLight*=1.-.45*shoreline;

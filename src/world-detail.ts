@@ -220,6 +220,8 @@ export class WorldDetail {
     // --- trees: woods densely, parks and cemeteries sparsely, and street trees along residential roads
     const trees: [number, number, number, number][] = [], budget = 2600, seedBase = tile.x * 7919 + tile.y * 104729;
     let rnd = (seedBase >>> 0) || 1; const random = () => { rnd = (Math.imul(rnd, 1664525) + 1013904223) >>> 0; return rnd / 4294967296; };
+    // Marine reserves are mapped as parks, and woods can overlap lakes: nothing is planted on mapped water.
+    const wet = waterCells(layers.water, extent);
     const scatter = (rings: Float32Array[], spacing: number, conifer: number) => {
       const polygons: Float32Array[][] = []; for (const raw of rings) { let area = 0; const n = raw.length / 2 - 1; for (let i = 0, j = n - 1; i < n; j = i++) area += (raw[j * 2] - raw[i * 2]) * (raw[j * 2 + 1] + raw[i * 2 + 1]); if (area > 0) polygons.push([raw]); else polygons.at(-1)?.push(raw); }
       const metre = extent / (scaleX * (360 / N)), inside = (x: number, y: number, raw: Float32Array) => { let hit = false; const n = raw.length / 2; for (let i = 0, j = n - 1; i < n; j = i++) { const ax = raw[i * 2], ay = raw[i * 2 + 1], bx = raw[j * 2], by = raw[j * 2 + 1]; if (ay > y !== by > y && x < ((bx - ax) * (y - ay)) / (by - ay) + ax) hit = !hit; } return hit; };
@@ -227,7 +229,7 @@ export class WorldDetail {
         const outer = poly[0]; let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; for (let i = 0; i < outer.length; i += 2) { x0 = Math.min(x0, outer[i]); x1 = Math.max(x1, outer[i]); y0 = Math.min(y0, outer[i + 1]); y1 = Math.max(y1, outer[i + 1]); }
         x0 = Math.max(0, x0); y0 = Math.max(0, y0); x1 = Math.min(extent, x1); y1 = Math.min(extent, y1); if (x1 <= x0 || y1 <= y0) continue;
         const want = Math.min(budget - trees.length, Math.round(((x1 - x0) * (y1 - y0)) / (metre * metre) / (spacing * spacing)));
-        for (let k = 0; k < want * 1.4 && trees.length < budget; k++) { const x = x0 + random() * (x1 - x0), y = y0 + random() * (y1 - y0); if (!inside(x, y, outer) || poly.slice(1).some((h) => inside(x, y, h))) continue; trees.push([lon(x), lat(y), random() < conifer ? 1 : 0, random()]); }
+        for (let k = 0; k < want * 1.4 && trees.length < budget; k++) { const x = x0 + random() * (x1 - x0), y = y0 + random() * (y1 - y0); if (!inside(x, y, outer) || poly.slice(1).some((h) => inside(x, y, h))) continue; if (wet?.(x, y)) continue; trees.push([lon(x), lat(y), random() < conifer ? 1 : 0, random()]); }
       }
     };
     for (const f of layers.landcover?.features ?? []) { if (performance.now() > slice.until) yield; if (f.type === 3 && f.properties.class === "wood") scatter(f.rings, 11, 0.2); }
@@ -410,6 +412,22 @@ function canopyGeometry(){
   return g;
 }
 
+/** Tests a tile point against its mapped water, rasterised to 256 cells a side (about 6 m); null when the tile is dry. */
+export function waterCells(water: MvtLayer | undefined, extent: number) {
+  const N = 256, areas = (water?.features ?? []).filter((f) => f.type === 3); if (!areas.length) return null;
+  const cells = new Uint8Array(N * N), scale = N / extent, rows: number[][] = Array.from({ length: N }, () => []);
+  for (const f of areas) {
+    for (const row of rows) row.length = 0;
+    // Even-odd scanlines through the cell centres, one feature at a time so overlapping areas add up and islands stay dry.
+    for (const ring of f.rings) { const n = ring.length / 2; for (let i = 0, j = n - 1; i < n; j = i++) {
+      const ax = ring[j * 2] * scale, ay = ring[j * 2 + 1] * scale, bx = ring[i * 2] * scale, by = ring[i * 2 + 1] * scale; if (ay === by) continue;
+      const from = Math.max(0, Math.ceil(Math.min(ay, by) - 0.5)), to = Math.min(N, Math.ceil(Math.max(ay, by) - 0.5));
+      for (let y = from; y < to; y++) rows[y].push(ax + ((bx - ax) * (y + 0.5 - ay)) / (by - ay));
+    } }
+    rows.forEach((xs, y) => { xs.sort((a, b) => a - b); for (let i = 0; i + 1 < xs.length; i += 2) cells.fill(1, y * N + Math.min(N, Math.max(0, Math.ceil(xs[i] - 0.5))), y * N + Math.min(N, Math.max(0, Math.ceil(xs[i + 1] - 0.5)))); });
+  }
+  return (x: number, y: number) => cells[Math.min(N - 1, Math.max(0, Math.floor(y * scale))) * N + Math.min(N - 1, Math.max(0, Math.floor(x * scale)))] === 1;
+}
 /** `detail` 1 for trees near the aircraft (250 triangles); 0 for distant ones (66), which cover a few pixels. */
 function treeGeometry(detail = 1) {
   // Three overlapping lumps make a broken, natural crown; vertex colour darkens the underside and the inner lumps.
